@@ -2,7 +2,7 @@
 
 在 DeepSeek Harness 里点 **优化**，让 AI 按你的任务优化整段提示词。简单问题可以只写一句，复杂任务可以分段，已有格式要求优先。输入框也能自动预览下一句或半句续写。看到灰字后，按一次 **Tab** 填入草稿，按 **Esc** 忽略。发送由你决定。
 
-**源码 0.7.1** · [安装说明](#安装) · [可选记忆](#可选记忆) · [数据与费用](#数据与费用) · [已发布的安装包](https://github.com/Sycun/dsh-prompt-assist/releases)
+**源码 0.7.2** · [安装说明](#安装) · [可选记忆](#可选记忆) · [数据与费用](#数据与费用) · [已发布的安装包](https://github.com/Sycun/dsh-prompt-assist/releases)
 
 ![输入半句后，按 Tab 只追加灰字](assets/inline.png)
 
@@ -32,7 +32,7 @@
 
 ![0.6.0 版的会议纪要预览，展示一种可选的三段式写法](assets/rewrite.png)
 
-草稿没有写完、关键信息不足或已经足够清楚时，模型可以保留原文。若改写可能改变原意，自动预览会静默收起这份改写，手动优化会提示保留原文并可重试。通过校验的灰字仍可独立采纳。模型调用失败、超时等错误仍会提示。
+草稿没有写完、关键信息不足或已经足够清楚时，模型可以保留原文。对包含多项要求的草稿，模型可在同一次请求里提供一句备选补充。整段改写未通过原意校验或只改了标点时，插件会尝试保留原稿并另起一段放入这句补充。补充句和完整成稿都要通过校验。没有合适的改写时，自动预览会收起，手动优化会提示保留原文。通过校验的灰字仍可独立采纳。模型调用失败、超时等错误仍会提示。
 
 ## 全局设置
 
@@ -102,18 +102,18 @@
 
 适用于 DeepSeek Harness 0.3.0-rc.2 的桌面版和 Web 界面。插件使用宿主已配置的模型，无需单独配置 API Key。其他版本尚未验证。
 
-1. 在 0.7.1 源码目录中运行 `npm pack --ignore-scripts`，把生成的 `dsh-prompt-assist-0.7.1.tgz` 保存在固定位置，无需解压。也可以从 [Releases](https://github.com/Sycun/dsh-prompt-assist/releases) 下载已发布版本，按实际文件名替换下方命令中的包名。0.4.0 及更早的版本需要手动触发空框预测。
+1. 在 0.7.2 源码目录中运行 `npm pack --ignore-scripts`，把生成的 `dsh-prompt-assist-0.7.2.tgz` 保存在固定位置，无需解压。也可以从 [Releases](https://github.com/Sycun/dsh-prompt-assist/releases) 下载已发布版本，按实际文件名替换下方命令中的包名。0.4.0 及更早的版本需要手动触发空框预测。
 2. 首次使用 DSH 桌面版时，先打开一次应用，让它初始化桌面配置。安装或升级前请完全退出 DSH，再在安装包所在目录运行以下命令。升级同名插件会保留原有开关。
 
     ```sh
-    dsh plugin --profile desktop add ./dsh-prompt-assist-0.7.1.tgz
+    dsh plugin --profile desktop add ./dsh-prompt-assist-0.7.2.tgz
     ```
 
 3. 重新打开 DSH，选择可用的模型。在可编辑会话的输入框底部找到 **✧ 优化** 或 **✧ 自动**。
 
 macOS 用户若终端找不到 dsh，可用应用内的 CLI。
 
-    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add ./dsh-prompt-assist-0.7.1.tgz
+    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add ./dsh-prompt-assist-0.7.2.tgz
 
 **Web 版** 将 desktop 改为 web，之后启动相应 Web 实例。通常只需安装到实际使用的配置。
 

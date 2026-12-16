@@ -372,7 +372,7 @@ test('记忆不能代替对话为数量、额外受保护术语或授权提供�
 test('手动和自动使用同一份专家改写示例，纯预测不携带优化规则', () => {
   for (const mode of ['rewrite', 'both']) {
     const example = JSON.parse(instructions[mode].match(/^示例改写 (.+)$/m)[1])
-    assert.deepEqual(Object.keys(example), mode === 'both' ? ['suffix', 'intent', 'rewrite'] : ['intent', 'rewrite'])
+    assert.deepEqual(Object.keys(example), mode === 'both' ? ['suffix', 'intent', 'rewrite', 'detail'] : ['intent', 'rewrite', 'detail'])
     assert.deepEqual(checkResult(sample, JSON.stringify(example), mode),
       { status: 'ready', intent: example.intent, rewrite: example.rewrite })
     assert.doesNotMatch(example.rewrite, /【任务目标】|【处理方法】|【交付要求】/)
@@ -419,6 +419,28 @@ test('写作请求可以重组背景、复述已有数量和润色语气，但�
     text.replace('五段三分', '五段四分'), text.replaceAll('三个方向', '四个方向'),
     text + '分成三页。', text + '必须提交。', text + '额外列出三个案例。',
   ]) assert.equal(check(draft, bad).status, 'changed', bad)
+})
+
+test('复杂草稿的独立补充可以替代失真或仅改标点的成稿，保持原文完整', () => {
+  const draft = '简报按三个方向来写，开头最好对仗'
+  const detail = '各部分的首句尽量字数相近、结构对应，并点明相应的主题。'
+  const intent = '优化简报结构'
+  const good = '请按三个方向组织简报，各部分的开头尽量对仗，呼应相应的主题。'
+  for (const mode of ['rewrite', 'both']) {
+    const run = (rewrite, extra = detail) => checkResult(draft, JSON.stringify({
+      ...(mode === 'both' && { suffix: null }), intent, rewrite, detail: extra,
+    }), mode)
+    for (const rewrite of [draft + '。', draft, good.replace('三个', '五个'), good + '并发布简报。']) {
+      assert.deepEqual(run(rewrite), { status: 'ready', intent, rewrite: draft + '\n\n' + detail })
+    }
+    assert.deepEqual(run(good), { status: 'ready', intent, rewrite: good })
+    assert.deepEqual(run(null), { status: 'keep', intent })
+    for (const bad of ['发送给大家。', '不要提及成本。', '请分成四段。', '我会整理。', draft, '标题\n说明', '文'.repeat(221)]) {
+      assert.deepEqual(run(good.replace('三个', '五个'), bad), { status: 'changed' })
+    }
+    assert.equal(run(good, [detail]).status, 'invalid')
+  }
+  assert.equal(checkResult('帮我梳理', JSON.stringify({ suffix: null, detail }), 'complete').status, 'invalid')
 })
 
 test('礼貌询问不是否定，保留真实否定、问句和授权范围', () => {

@@ -7,12 +7,14 @@ const edit = `你是专业的提示词编写专家。把 draft 优化为用户�
 先把零散的口语要求组织成明确的任务，再把笼统偏好落到具体的写法或判断标准上。改写应对完成任务有实质帮助，避免只换标点、同义替换或照抄。比如“语气亲切些”可以明确为“像熟人间的邀请，用自然的称呼和日常用语”。“首句尽量对仗”可以明确为“首句尽量字数相近、结构对应，分别点明各段主旨”。
 根据任务选择最清楚的写法，优先遵循用户指定的格式。简单问题用一句话说清，复杂任务按需使用自然段、短标题或项目符号。必要时补充有依据的方法或质量标准，比较时明确共同维度，排查时区分现象、证据与推断。避免固定模板、泛泛的专家自称和无意义扩写。
 rules 是可选的行文、排版与结构偏好，服从草稿要求。保留数字及单位、限制词、完整否定短语、关键操作、专名、引文、代码、路径、链接和占位符，保持各项数量的对应关系，复述数量时沿用原有名词。不要新增数字、限制、操作或授权。输出前核对原意和约束。
-intent 用简短短语概括用户目标。rewrite 写完整提示词正文，不加改写说明。草稿已足够好、尚未写完、缺少关键信息无法确定意图或仅含代码时，rewrite 为 null。`
+intent 用简短短语概括用户目标。rewrite 写完整提示词正文，不加改写说明。草稿已足够好、尚未写完、缺少关键信息无法确定意图或仅含代码时，rewrite 为 null。
+完整草稿包含多项写作要求、数量或限制时，另给一个备选字段 detail。假设保留用户原稿，写一句可以直接另起一段放在原稿后的具体指导，细化原有目标。用肯定句，避开原稿已有的数字、术语和限制，不新增操作或任务。它与 rewrite 独立，不能充当续写。简单请求和 rewrite 为 null 时省略 detail。`
 function example(combined) {
   const result = {
     ...(combined && { suffix: null }),
     intent: '整理会议纪要',
     rewrite: '请将会议记录整理成 3 条要点，归纳重复讨论，区分已定事项和待确认的问题。不要添加推测。',
+    detail: '归纳重复讨论，区分已定事项和待确认的问题。',
   }
   return '示例输入 {"draft":"请把那个会议记录整理一下，整理成 3 条要点，不要添加推测。"}\n示例改写 ' + JSON.stringify(result)
 }
@@ -22,7 +24,7 @@ const append = `只补全当前未写完的话。suffix 必须能直接拼接到
 export const instructions = {
   rewrite: `${boundary}
 ${edit}
-仅输出一个 JSON 对象，字段为 intent 和 rewrite。
+仅输出一个 JSON 对象，字段为 intent、rewrite 和可选的 detail。
 ${example(false)}`,
   next: `${boundary}
 ${predict}
@@ -37,7 +39,7 @@ ${edit}
 续写规则仅用于 suffix 和 candidates。
 ${predict}
 ${append}
-先写续写候选，再写 intent 和 rewrite。完整草稿只优化整段，suffix 为 null 并省略 candidates。未写完时只写能直接接在原文末尾的短后缀，rewrite 为 null。严禁把改写稿或其他完整请求放入 suffix 或 candidates。不得把预测内容混入改写。
+先写续写候选，再写 intent、rewrite 和可选的 detail。完整草稿只优化整段，suffix 为 null 并省略 candidates。未写完时只写能直接接在原文末尾的短后缀，rewrite 为 null。严禁把改写稿或其他完整请求放入 suffix 或 candidates。不得把预测内容混入改写。
 ${example(true)}
 未写完的示例，draft 为“请把上面的讨论整理成会议纪”时，可输出 {"suffix":"要。","intent":"整理会议纪要","rewrite":null}。`,
 }
@@ -175,7 +177,7 @@ function facts(text, pattern) {
 function wording(text) {
   return text.replace(/(?<!可)能不能|可不可以/gu, '能否')
     .replace(/不同(?=的|主题|方向|场景|维度|方案|角度|观点)/gu, '各类')
-    .replace(/不太好(?=[，,。；;]\s*能否)/gu, '欠佳')
+    .replace(/(写法|形式|措辞|文风|语气|句式|罗列)不太好(?=[，,。；;]|$)/gu, '$1欠佳')
 }
 
 // Recognize time references and compound formats in rewrites without changing
@@ -249,6 +251,11 @@ function matchesDraft(original, text, terms) {
   return !constraintsChanged(original, text) && protectedTerms(text) === protectedTerms(original)
 }
 
+function validDetail(line, terms) {
+  return validDraft(line) && !sensitive.test(line) && line.length <= 220 && /\p{L}/u.test(line) &&
+    !/[\r\n\u2028\u2029]|^[-*#>【\[]/u.test(line) && !reply.test(line) && matchesDraft('', line, terms)
+}
+
 // Compatibility with older responses. New requests ask for finished prose.
 // Keep the user's complete original when the objective loses a constraint.
 // Never trim a failed sentence into a potentially different instruction.
@@ -260,9 +267,7 @@ function compose(original, data, terms) {
   function pick(options) {
     for (const value of options) {
       const line = value.trim()
-      if (!validDraft(line) || sensitive.test(line) || line.length > 220 || !/\p{L}/u.test(line) ||
-          /[\r\n\u2028\u2029]|^[-*#>【\[]/u.test(line) || reply.test(line) || chosen.has(line) ||
-          !matchesDraft('', line, terms)) continue
+      if (chosen.has(line) || !validDetail(line, terms)) continue
       chosen.add(line)
       return line
     }
@@ -283,17 +288,36 @@ function checkRewrite(original, data, terms, completions) {
   const intent = data.intent.trim()
   if (data.rewrite === null) return { status: 'keep', intent }
   if (!validDraft(data.rewrite) || sensitive.test(data.rewrite)) return invalid
+  if (data.detail != null && typeof data.detail !== 'string') return invalid
   let rewrite = data.rewrite.trim()
   if (Object.hasOwn(data, 'methods') || Object.hasOwn(data, 'deliverables')) {
+    if (Object.hasOwn(data, 'detail')) return invalid
     if (![data.methods, data.deliverables].every(list => Array.isArray(list) && list.length > 0 &&
         list.length <= 3 && list.every(item => typeof item === 'string'))) return invalid
     rewrite = compose(original.trim(), data, terms)
     if (!rewrite || !validDraft(rewrite)) return { status: 'changed' }
   }
+  const primary = checkText(original, rewrite, intent, terms, completions)
+  // Never splice a rejected model rewrite into the draft. A separate detail
+  // can stand on its own, but both it and the finished text must pass.
+  if (!data.detail) return primary
+  const words = text => text.replace(/[\p{P}\s]/gu, '')
+  if (primary.status === 'changed' || words(original) === words(rewrite)) {
+    const line = data.detail.trim()
+    const fallback = original.trimEnd() + '\n\n' + line
+    if (validDetail(line, terms) && !repeatsDraft(original, line) && validDraft(fallback)) {
+      const result = checkText(original, fallback, intent, terms)
+      if (result.status === 'ready') return result
+    }
+  }
+  return primary
+}
+
+function checkText(original, rewrite, intent, terms, completions) {
   if (rewrite === original.trim()) return { status: 'keep', intent }
   if (reply.test(rewrite) || /^(?:优化(?:结果|后的提示词)|改写(?:结果|后的提示词)|optimized prompt)\s*[：:。.\n]/iu.test(rewrite) ||
       /<\/?(?:think|analysis|reasoning)\b/iu.test(rewrite) || !/\p{L}/u.test(rewrite) ||
-      !validSections(rewrite)) return invalid
+      !validSections(rewrite)) return { status: 'invalid' }
   const size = original.trim().length
   if (rewrite.length > Math.min(size * 4 + 64, size * 1.6 + 360) ||
       rewrite.length < size * 0.45 || !matchesDraft(original, rewrite, terms)) {
@@ -305,7 +329,7 @@ function checkRewrite(original, data, terms, completions) {
   if (rewrite.startsWith(original) && !/[。！？.!?]$/u.test(original)) {
     const tail = rewrite.slice(original.length)
     if (/^[\p{L} ]{1,16}(?:$|[。.!！?？])/u.test(tail.split(extraTask, 1)[0])) {
-      if (!completions) return invalid
+      if (!completions) return { status: 'invalid' }
       completions.push(tail)
       return { status: 'keep' }
     }
@@ -384,7 +408,7 @@ function candidatesFor(original, values, history, input) {
 function outputFields(body, mode, input) {
   const allowed = mode === 'rewrite' ? ['intent', 'rewrite']
     : mode === 'both' ? ['intent', 'rewrite', 'suffix'] : ['suffix']
-  if (mode === 'rewrite' || mode === 'both') allowed.push('methods', 'deliverables')
+  if (mode === 'rewrite' || mode === 'both') allowed.push('detail', 'methods', 'deliverables')
   if (mode !== 'rewrite' && input.count > 1) allowed.push('candidates')
   const keys = new Set()
   for (const [, name] of body.matchAll(/[{,]\s*"((?:[^"\\]|\\.)*)"\s*:/g)) {
