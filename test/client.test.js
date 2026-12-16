@@ -732,3 +732,51 @@ test('大段替换退化为整块差异，保留共同首尾与所有内容', ()
     { tag: 'ins', text: b }, { tag: 'span', text: '后' },
   ])
 })
+
+test('记忆按来源独立授权，只向宿主提供会话标识和开关，关闭上下文时不再请求', async () => {
+  const ui = desktop()
+  const a = ui.mount('session-a')
+  const b = ui.mount('session-b')
+  assert.equal(a.ctrl.get().memory.user, false)
+  assert.equal(a.ctrl.get().memory.project, false)
+  assert.equal(a.ctrl.get().memory.sync, false)
+  const permission = { source: 'demo', user: true, project: false, sync: true }
+  a.ctrl.saveMemory({ ...permission, cwd: '/example', entries: [{ text: '不会保存' }] })
+  assert.deepEqual({ ...b.ctrl.get().memory }, permission)
+  assert.deepEqual(JSON.parse(ui.storage.get('dsh-prompt-assist.memory.v1')), permission)
+  const first = b.ctrl.run()
+  assert.deepEqual(b.requests[0].payload.memory, { sessionId: 'session-b', source: 'demo', user: true, project: false })
+  a.ctrl.saveMemory({ ...permission, user: false, project: true })
+  assert.equal(b.ctrl.get().memory.sync, false)
+  assert.equal(b.requests[0].signal.aborted, true)
+  b.requests[0].finish('过期改写')
+  await first
+  assert.notEqual(b.ctrl.get().status, 'ready')
+  assert.equal(desktop(ui.storage).mount().ctrl.get().memory.project, true)
+  b.ctrl.toggleContext()
+  const second = b.ctrl.run()
+  assert.equal(b.requests[1].payload.memory, undefined)
+  b.requests[1].finish('无记忆')
+  await second
+  assert.equal(b.ctrl.get().text, '无记忆')
+})
+
+test('关闭最后一个读取开关后清除来源标识和同步授权，重启时仍关闭', () => {
+  const ui = desktop()
+  const { ctrl } = ui.mount()
+  const settings = { source: 'demo', user: true, project: false, sync: true }
+  ctrl.saveMemory(settings)
+  ctrl.saveMemory({ ...settings, user: false })
+  const off = { source: '', user: false, project: false, sync: false }
+  assert.deepEqual(JSON.parse(ui.storage.get('dsh-prompt-assist.memory.v1')), off)
+  assert.deepEqual({ ...desktop(ui.storage).mount().ctrl.get().memory }, off)
+})
+
+test('记忆设置损坏、授权类型不符合约定或没有来源时默认不读取', () => {
+  for (const raw of ['{', 'null', '{"source":"demo","user":"true"}', '{"user":true}', '{"source":"../else","user":true}']) {
+    const ui = desktop(new Map([['dsh-prompt-assist.memory.v1', raw]])).mount()
+    ui.ctrl.run()
+    assert.equal(ui.requests[0].payload.memory, undefined)
+    ui.requests[0].finish('不受影响')
+  }
+})

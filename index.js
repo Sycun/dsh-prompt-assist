@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { instructions, modelInput, checkResult, partialSuffix } from './policy.js'
+import { createMemory } from './memory.js'
+import { systemFor, modelInput, checkResult, partialSuffix } from './policy.js'
 import { createLedger, tokenCounts, validBudget } from './usage.js'
 
 export const name = 'prompt-assist'
@@ -60,7 +61,7 @@ async function generate(llm, { provider, model }, input, maxTokens, signal, rece
     content: [{ type: 'text', text: JSON.stringify(input) }],
     source: { kind: 'dsh-prompt-assist' },
   })
-  const stream = call.stream({ ...call.config, system: instructions[mode], messages: [message], signal })
+  const stream = call.stream({ ...call.config, system: systemFor(input), messages: [message], signal })
   receipt.started = true
   const assembler = new BlockAssembler()
   const kinds = new Map()
@@ -119,12 +120,14 @@ function ndjson(run, abort) {
 export function apply(ctx) {
   const lifetime = new AbortController()
   const ledger = createLedger(ctx)
+  const memory = createMemory(ctx)
   const cache = createCache()
   const pending = new Set()
   ctx.effect(() => async () => {
     lifetime.abort()
     await Promise.allSettled(pending)
     cache.clear()
+    memory.clear()
     await ledger.close()
   })
 
@@ -145,16 +148,32 @@ export function apply(ctx) {
     },
   })
 
+  ctx.connection.fetch.register({
+    path: '/api/dsh-prompt-assist/memory', methods: ['POST'], requestBody: 'buffered',
+    async fetch(request) {
+      const value = await json(request, 2048)
+      if (value instanceof Response) return value
+      const job = memory.manage(value, AbortSignal.any([lifetime.signal, request.signal]))
+      pending.add(job)
+      try { return response(200, await job) } finally { pending.delete(job) }
+    },
+  })
+
   async function preview(value, input, signal, deadline, delta) {
     const { mode = 'rewrite' } = input
     if (mode === 'next' && !input.history) return { status: 'keep', stats: await ledger.read(), cached: false }
+    if (value.memory) {
+      const summaries = await memory.recall(value.memory, input, signal)
+      if (signal.aborted) return { status: 'timeout' }
+      if (summaries.length) input = { ...input, memories: summaries }
+    }
     const key = value.scope && createHash('sha256')
-      .update(JSON.stringify([value.scope, value.provider, value.model, input])).digest('hex')
+      .update(JSON.stringify([value.scope, value.provider, value.model, value.memory?.sessionId, value.memory?.source, input])).digest('hex')
     const found = cache.get(key)
     if (found) return { ...found, stats: await ledger.hit(), cached: true }
     // Approximate the input using UTF-8 bytes, including the system policy
     // and message framing. This is a local guard, not a provider billing cap.
-    const size = Buffer.byteLength(instructions[mode]) + Buffer.byteLength(JSON.stringify(input))
+    const size = Buffer.byteLength(systemFor(input)) + Buffer.byteLength(JSON.stringify(input))
     const limit = mode === 'next' || mode === 'complete' ? 512 * (input.count ?? 1) : 4608
     const reservation = await ledger.reserve(Math.ceil(size / 3) + 16, limit)
     if (!reservation.maxTokens) return { status: 'budget', stats: reservation.stats, cached: false }
@@ -166,6 +185,11 @@ export function apply(ctx) {
       result = { status: deadline.aborted ? 'timeout' : 'model' }
     }
     const stats = await ledger.settle(reservation, receipt)
+    if (input.memories?.length && ['ready', 'keep'].includes(result.status)) {
+      const used = { user: 0, project: 0 }
+      for (const row of input.memories) used[row.scope]++
+      result = { ...result, memoryUsed: used }
+    }
     if (!signal.aborted) cache.put(key, result)
     return { ...result, stats, cached: false }
   }
@@ -182,7 +206,8 @@ export function apply(ctx) {
           || (value.stream !== undefined && typeof value.stream !== 'boolean')) {
         return response(400, { status: 'input' })
       }
-      const input = modelInput(value)
+      // The host resolves the session and obtains summaries. The client cannot supply memory text.
+      const input = modelInput({ ...value, memories: undefined })
       if (!input) return response(400, { status: 'input' })
       if (lifetime.signal.aborted || request.signal.aborted) return response(503, { status: 'model' })
       const deadline = AbortSignal.timeout(input.mode === 'next' || input.mode === 'complete' ? 12000 : 35000)

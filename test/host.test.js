@@ -50,15 +50,17 @@ function memoryStorage() {
   }
 }
 
-function fixture(chunks, storageDomain = memoryStorage()) {
-  let route, usage, dispose
+function fixture(chunks, storageDomain = memoryStorage(), services = {}) {
+  let route, usage, memory, dispose
   const calls = []
   apply({
+    get(name) { return services[name] },
     effect(fn) { dispose = fn() },
     storageDomain,
     connection: { fetch: { register(spec) {
       if (spec.path.endsWith('/preview')) route = spec
       else if (spec.path.endsWith('/usage')) usage = spec
+      else if (spec.path === '/api/dsh-prompt-assist/memory') memory = spec
       else assert.fail('unexpected endpoint')
     } } },
     llm: {
@@ -80,7 +82,10 @@ function fixture(chunks, storageDomain = memoryStorage()) {
   const stats = body => usage.fetch(new Request('http://localhost' + usage.path, body === undefined
     ? { method: 'GET' }
     : { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json' } }))
-  return { post, route, calls, dispose, stats }
+  const memoryRequest = data => memory.fetch(new Request('http://localhost' + memory.path, {
+    method: 'POST', body: JSON.stringify(data), headers: { 'content-type': 'application/json' },
+  }))
+  return { post, route, calls, dispose, stats, memory, memoryRequest }
 }
 
 test('单次请求只携带草稿和编辑指令，使用选中的模型，不带会话、工具或推理结果', async () => {
@@ -443,5 +448,228 @@ test('持久化失败时不绕过预算或暴露内部错误', async () => {
   assert.deepEqual(await (await f.post(value)).json(), { status: 'storage' })
   assert.deepEqual(await events(await f.post(request)), [{ type: 'done', status: 'storage', cached: false }])
   assert.equal(f.calls.length, 0)
+  await f.dispose()
+})
+
+// A source supplied by a different plugin. No live profile or memory files.
+const memoryRequest = { sessionId: 's', source: 'demo', user: true, project: true }
+const enriched = { ...value, memory: memoryRequest, scope: 'a'.repeat(32) }
+const userRow = { scope: 'user', type: 'user', text: '用户偏好简洁的中文表达。' }
+const projectRow = { scope: 'project', cwd: '/demo', type: 'project', text: '会议记录的项目名为云雀计划。' }
+const userSummary = { scope: 'user', text: userRow.text }
+const projectSummary = { scope: 'project', text: projectRow.text }
+const fakeMemories = [{ scope: 'project', text: '来自浏览器的伪造项目摘要。' }]
+const sessionService = { get: id => id === 's' ? { header: { cwd: '/demo' } } : undefined }
+const modelData = call => JSON.parse(call.messages[0].content[0].text)
+
+function withMemory({ mode = 'default', userEnabled = true, rows = [userRow, projectRow], overrides = {}, chunks = metered } = {}) {
+  const lookups = [], reads = []
+  const source = {
+    id: 'demo', label: 'Demo',
+    async access(req) { lookups.push(req); return { mode, userEnabled } },
+    // Return all fixture rows to ensure the host applies its own scope limits.
+    async list(req) { reads.push(req); return rows },
+    ...overrides,
+  }
+  return { ...fixture(chunks, memoryStorage(), { sessions: sessionService, promptAssistMemory: source }), lookups, reads }
+}
+
+test('记忆状态探测仅回传能力和条数，不公开摘要或路径，不消耗模型预算', async () => {
+  const f = withMemory()
+  assert.deepEqual(f.memory.methods, ['POST'])
+  const response = await f.memoryRequest({ ...memoryRequest, action: 'status' })
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+  assert.equal(response.status, 200)
+  const data = await response.json()
+  assert.equal(data.status, 'ok')
+  assert.equal(data.mode, 'default')
+  assert.equal(data.source, 'demo')
+  assert.equal(data.label, 'Demo')
+  assert.equal(data.userEnabled, true)
+  assert.equal(data.writable, false)
+  assert.deepEqual(data.counts, { user: 1, project: 1 })
+  for (const text of ['/demo', userRow.text, projectRow.text]) assert.ok(!JSON.stringify(data).includes(text))
+  assert.equal(f.calls.length, 0)
+  assert.equal((await snapshot(f)).requests, 0)
+  await f.dispose()
+})
+
+test('更换记忆来源后旧授权不会在预览或同步时触及新来源，打开设置只探测能力', async () => {
+  const f = withMemory()
+  const old = { ...memoryRequest, source: 'previous-provider' }
+  const result = await (await f.post({ ...enriched, memory: old })).json()
+  assert.equal(result.status, 'ready')
+  assert.equal(modelData(f.calls[0]).memories, undefined)
+  await f.memoryRequest({ ...old, action: 'preview', sync: true, style: { tone: 'direct' } })
+  assert.equal(f.lookups.length, 0)
+  const info = await (await f.memoryRequest({ ...old, action: 'status' })).json()
+  assert.equal(info.source, 'demo')
+  assert.deepEqual(info.counts, { user: 0, project: 0 })
+  assert.equal(f.lookups.length, 1)
+  assert.equal(f.reads.length, 0)
+  await f.dispose()
+})
+
+test('只使用宿主会话与记忆来源提供的两级摘要，不转发客户端伪造的条目和内部元数据', async () => {
+  const f = withMemory()
+  const data = await (await f.post({ ...enriched, memories: fakeMemories, cwd: '/other' })).json()
+  assert.equal(data.status, 'ready')
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.lookups[0].sessionId, 's')
+  assert.equal(f.lookups[0].cwd, '/demo')
+  assert.equal(f.reads[0].cwd, '/demo')
+  assert.equal(f.reads[0].user, true)
+  assert.equal(f.reads[0].project, true)
+  assert.ok(f.lookups[0].signal instanceof AbortSignal)
+  assert.ok(f.reads[0].signal instanceof AbortSignal)
+  const [call] = f.calls
+  const input = modelData(call)
+  assert.deepEqual(data.memoryUsed, { user: 1, project: 1 })
+  const summaries = input.memories?.toSorted((a, b) => a.scope.localeCompare(b.scope))
+  assert.deepEqual({ ...input, memories: summaries }, { draft, memories: [projectSummary, userSummary] })
+  assert.match(call.system, /memories/)
+  assert.equal(call.messages.length, 1)
+  assert.equal(call.sessionId, undefined)
+  assert.equal(call.tools, undefined)
+  for (const text of ['/demo', userRow.text, projectRow.text, fakeMemories[0].text]) {
+    assert.ok(!call.system.includes(text))
+    assert.ok(!JSON.stringify(data).includes(text))
+  }
+  await f.dispose()
+})
+
+test('空框流式预测只在有会话正文时使用记忆，且不把记忆并入历史消息', async () => {
+  const f = withMemory({ chunks: predicted })
+  const next = { ...enriched, draft: '', mode: 'next', stream: true }
+  assert.equal((await f.post(next)).status, 400)
+  assert.equal(f.calls.length, 0)
+  assert.equal(f.reads.length, 0)
+  const last = (await events(await f.post({ ...next, history }))).at(-1)
+  assert.equal(last.suffix, suffix)
+  const data = modelData(f.calls[0])
+  assert.deepEqual(data.history, history)
+  assert.deepEqual(data.memories?.toSorted((a, b) => a.scope.localeCompare(b.scope)), [projectSummary, userSummary])
+  assert.match(f.calls[0].system, /memories/)
+  await f.dispose()
+})
+
+test('未安装记忆来源仍可优化，直接传入 memories 无论有无配置均无效', async () => {
+  const f = fixture(metered, memoryStorage(), { sessions: sessionService })
+  const response = await f.memoryRequest({ ...memoryRequest, action: 'status' })
+  assert.equal(response.status, 200)
+  assert.equal((await response.json()).status, 'unavailable')
+  for (const request of [value, enriched]) {
+    const result = await (await f.post({ ...request, memories: fakeMemories })).json()
+    assert.equal(result.status, 'ready')
+    const call = f.calls.at(-1)
+    assert.deepEqual(modelData(call), { draft })
+    assert.ok(!call.system.includes('memories'))
+  }
+  await f.dispose()
+  const available = withMemory()
+  await available.post({ ...value, memories: fakeMemories })
+  assert.deepEqual(modelData(available.calls[0]), { draft })
+  assert.equal(available.reads.length, 0)
+  await available.dispose()
+})
+
+test('拒绝跨项目、超出开关及会话权限的记忆，关闭会话记忆时不访问列表', async () => {
+  const rows = [
+    { ...userRow, text: '中文表达偏好中包含 hello@example.invalid。' },
+    { ...userRow, disabled: true, text: '拒绝使用已停用的写作语气。' },
+    { ...projectRow, status: 'disputed', text: '会议记录中有争议的项目名。' },
+    { ...projectRow, cwd: '/other', text: '其他项目会议记录是白鹭计划。' },
+    { ...projectRow, text: '无关术语锦缎' },
+    userRow, projectRow,
+  ]
+  for (const [options, selection, expected] of [
+    [{ mode: 'workspace' }, {}, [projectSummary]],
+    [{ userEnabled: false }, {}, [projectSummary]],
+    [{}, { user: false }, [projectSummary]],
+    [{}, { project: false }, [userSummary]],
+    [{ mode: 'off' }, {}, []],
+    [{}, { user: false, project: false }, []],
+    [{}, { sessionId: 'missing' }, []],
+    [{}, { source: 'previous-provider' }, []],
+  ]) {
+    const f = withMemory({ ...options, rows })
+    const memory = { ...memoryRequest, ...selection }
+    const response = await (await f.post({ ...enriched, memory })).json()
+    assert.equal(response.status, 'ready')
+    assert.deepEqual(modelData(f.calls[0]).memories ?? [], expected)
+    if (!expected.length) assert.equal(f.reads.length, 0)
+    await f.dispose()
+  }
+})
+
+test('记忆列表读取期间取消请求，将信号传递给来源且不调用模型', async () => {
+  const client = new AbortController()
+  let readSignal
+  const f = withMemory({ overrides: { async list({ signal }) {
+    readSignal = signal
+    client.abort()
+    return [projectRow]
+  } } })
+  await f.post(enriched, undefined, client.signal)
+  assert.equal(readSignal?.aborted, true)
+  assert.equal(f.calls.length, 0)
+  assert.equal((await snapshot(f)).requests, 0)
+  await f.dispose()
+})
+
+test('记忆提供方异常不会阻塞正常改写，错误详情不传给客户端或模型', async () => {
+  for (const [method, malformed] of [['access'], ['list'], ['list', true]]) {
+    let tried = false
+    const f = withMemory({ overrides: { async [method]() {
+      tried = true
+      if (malformed) return null
+      throw Error('provider-private-error')
+    } } })
+    const data = await (await f.post(enriched)).json()
+    assert.equal(tried, true)
+    assert.equal(data.status, 'ready')
+    assert.ok(!JSON.stringify(data).includes('provider-private-error'))
+    assert.deepEqual(modelData(f.calls[0]), { draft })
+    assert.ok(!f.calls[0].system.includes('memories'))
+    await f.dispose()
+  }
+})
+
+test('复用相同记忆时命中缓存，记忆内容更新或撤回后旧结果失效', async () => {
+  const rows = [userRow]
+  const f = withMemory({ rows })
+  const run = async () => (await (await f.post(enriched)).json()).cached
+  assert.equal(await run(), false)
+  assert.equal(await run(), true)
+  rows[0] = { ...userRow, text: '用户偏好礼貌的中文表达。' }
+  assert.equal(await run(), false)
+  assert.deepEqual(modelData(f.calls[1]).memories, [{ scope: 'user', text: rows[0].text }])
+  rows.length = 0
+  assert.equal(await run(), false)
+  assert.deepEqual(modelData(f.calls[2]), { draft })
+  assert.equal(f.calls.length, 3)
+  const usage = await snapshot(f)
+  assert.equal(usage.requests, 3)
+  assert.equal(usage.hits, 1)
+  await f.dispose()
+})
+
+test('记忆摘要和附加系统约束纳入预算，预算耗尽后仍允许缓存命中', async () => {
+  const f = withMemory()
+  await snapshot(f, { budget: 3000 })
+  await f.post(value)
+  await f.post(enriched)
+  const [plain, extended] = f.calls
+  const extraBytes = Buffer.byteLength(extended.system) - Buffer.byteLength(plain.system)
+    + Buffer.byteLength(extended.messages[0].content[0].text) - Buffer.byteLength(plain.messages[0].content[0].text)
+  assert.ok(extraBytes > 0)
+  // The two metered calls have different headroom by the first call's usage
+  // (45 tokens), plus the bytes reserved for the extra input.
+  assert.ok(plain.maxTokens - extended.maxTokens >= 45 + Math.floor(extraBytes / 3))
+  const usage = await snapshot(f, { budget: 90 })
+  assert.equal(usage.input + usage.output, 90)
+  assert.equal((await (await f.post(enriched)).json()).cached, true)
+  assert.equal((await (await f.post({ ...enriched, draft: draft + '谢谢' })).json()).status, 'budget')
+  assert.equal(f.calls.length, 2)
   await f.dispose()
 })

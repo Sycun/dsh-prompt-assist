@@ -2,7 +2,7 @@
 
 在 DeepSeek Harness 输入框里，按 **Tab** 预测下一句或采纳续写，点 **优化** 预览整段改写。插件只编辑草稿，发送由你决定。
 
-[下载 v0.3.0 安装包](https://github.com/Sycun/dsh-prompt-assist/releases/download/v0.3.0/dsh-prompt-assist-0.3.0.tgz) · [安装说明](#安装) · [更新日志与校验文件](https://github.com/Sycun/dsh-prompt-assist/releases/tag/v0.3.0) · [数据与费用](#数据与费用)
+**0.4.0** · [下载安装包](https://github.com/Sycun/dsh-prompt-assist/releases/download/v0.4.0/dsh-prompt-assist-0.4.0.tgz) · [安装说明](#安装) · [可选记忆](#可选记忆) · [数据与费用](#数据与费用) · [更新记录](https://github.com/Sycun/dsh-prompt-assist/releases)
 
 ![输入半句后，按 Tab 只追加灰字](assets/inline.png)
 
@@ -43,9 +43,33 @@
 
 切换会话、编辑原文、切换模型或取消会使旧建议失效。采纳时再次核对草稿版本，之后可用 **⌘Z** 或 **Ctrl+Z** 撤销。仅处理 4000 个 UTF-16 代码单元以内的普通文本，跳过含附件、结构化引用或以 /、! 开头的草稿。灰字限单行，最多 160 个 UTF-16 代码单元。
 
+## 可选记忆
+
+打开输入框下方的 **优化 / 自动 → 下拉箭头 → 记忆**。三个开关均默认关闭，即时生效。没有兼容来源时，可以继续使用当前会话、手动改写、Tab 续写和本地偏好，不需要安装指定的记忆插件。
+
+![记忆来源、作用范围和可用摘要条数](assets/memory.png)
+
+| 功能 | 用途 |
+| --- | --- |
+| 复用用户记忆 | 参考跨项目的语言、篇幅、语气等表达习惯。 |
+| 复用项目记忆 | 只在当前会话所在项目内，按草稿和最近对话的词语关联选取摘要。切换会话后按新的工作目录匹配。 |
+| 同步学习偏好 | 开启「常用 → 学习输入偏好」和「复用用户记忆」后可选。来源必须支持写入。采纳至少 3 次、形成稳定偏好后可预览。 |
+
+**可用条数和实际使用条数可能不同。** 可用条数是筛选后的候选总数。改写建议会标出实际附带的用户和项目摘要条数，续写可悬停查看「采纳」按钮的提示。每级最多 2 条，每条最多 160 个 UTF-16 代码单元，合计最多 480 个。关闭「结合当前会话」会暂停记忆引用和同步。会话为「仅工作区」时停用用户记忆和写入，会话关闭记忆时两级都停用。
+
+**同步需要逐次确认。** 打开开关后，点「预览同步」查看即将写入的风格摘要。点「确认写入」才会新增或更新用户级「提示词输入偏好」。预览两分钟有效。只写入风格标签、日期和来源标记，不写草稿、对话、统计数字或项目详情。已有同名手写内容或检测到人工修改时停止更新。清空本地统计、关闭开关不会删除外部记忆，可到记忆来源管理已写入的条目。
+
+![演示会话中的同步预览](assets/memory-sync.png)
+
+**数据范围**　启用后，筛选出的摘要会随草稿发给所选模型，增加输入用量。插件自身不为检索和同步额外调用模型。草稿和本轮要求优先，记忆仅供参考。来源超时、卸载、权限不足或没有匹配项时，照常处理草稿。
+
+**更换记忆来源**　打开「记忆」页或点击「刷新记忆」时，插件会向兼容来源查询当前会话的可用范围。查询可以使用会话标识和工作目录。普通改写和补全只会联系你已启用的来源。来源变更或暂时不可用时，可点「撤销记忆授权」清除旧选择。启用新来源需要重新勾选范围，关闭两个读取开关也会清除授权。
+
+内置兼容适配器已在 DSH Auto Memory 1.13.0 验证。其列表接口会在 DSH 宿主内枚举各工作区的索引信息。适配器在宿主内按作用域筛选，仅向模型传递入选摘要和层级，不向模型传递目录、记忆正文、证据或其他工作区的索引。跳过未索引、未确认的候选、已停用、失效、争议和被取代的记录。此版本的配置接口未公开全局用户层开关，用户级读取需要在本插件独立开启。若不希望使用用户层，请在此处保持关闭或将会话设为仅工作区。
+
 ## 数据与费用
 
-**未发送的草稿也可能交给模型。** 插件通过 DSH 的 Connection 和 LLM 服务向对应模型提交编辑指令、草稿和已启用的上下文摘录。改写请求会附上填写的规则，所有相关请求会附上词表及已生效的偏好标签。请先确认你愿意把这些内容交给所选模型。取消已发起的请求仍可能计费。
+**未发送的草稿也可能交给模型。** 插件通过 DSH 的 Connection 和 LLM 服务向对应模型提交编辑指令、草稿和已启用的上下文摘录、记忆摘要。改写请求会附上填写的规则，所有相关请求会附上词表及已生效的偏好标签。请先确认你愿意把这些内容交给所选模型。取消已发起的请求仍可能计费。
 
 - 上下文来自当前会话已加载的最近 60 个节点，最多选 20 条可用正文参与本地排序。最终只发送最多 6 条用户或助手正文，每条最多 1000 个 UTF-16 代码单元，合计最多 5000 个。跳过工具调用、工具结果和推理内容。不会扫描其他会话或工作区文件。
 - 对相同会话输入框、模型、草稿、上下文和请求选项，成功结果可在宿主内存中复用 60 秒，最多 64 条，命中不再调用模型。切换会话不会复用其他会话的结果。
@@ -63,27 +87,22 @@
 
 适用于 DeepSeek Harness 0.3.0-rc.2 的桌面版和 Web 界面。插件使用宿主已配置的模型，无需单独配置 API Key。其他版本尚未验证。
 
-从 [GitHub Releases](https://github.com/Sycun/dsh-prompt-assist/releases/tag/v0.3.0) 下载安装包后，可直接执行第二步。旧本地试用包 dsh-prompt-optimizer 和本项目使用不同包名，升级前请确认旧包来源，避免同时启用两份插件。
-
-1. 使用 Node.js 24.9 或更高版本，在 0.3.0 源码目录运行以下命令生成安装包。
-
-    ```sh
-    npm pack --ignore-scripts
-    ```
-
-2. 把安装包留在固定位置，完全退出 DSH。在安装包所在目录运行以下命令。
+1. 下载 [dsh-prompt-assist-0.4.0.tgz](https://github.com/Sycun/dsh-prompt-assist/releases/download/v0.4.0/dsh-prompt-assist-0.4.0.tgz)，保存在固定位置，无需解压。可用 [SHA-256 校验文件](https://github.com/Sycun/dsh-prompt-assist/releases/download/v0.4.0/dsh-prompt-assist-0.4.0.tgz.sha256) 核对下载内容。
+2. 完全退出 DSH。在安装包所在目录运行以下命令。升级同名插件时可直接执行，原有开关保留。
 
     ```sh
-    dsh plugin --profile desktop add ./dsh-prompt-assist-0.3.0.tgz
+    dsh plugin --profile desktop add ./dsh-prompt-assist-0.4.0.tgz
     ```
 
 3. 重新打开 DSH，选择可用的模型。在可编辑会话的输入框底部找到 **✧ 优化** 或 **✧ 自动**。
 
 macOS 用户若终端找不到 dsh，可用应用内的 CLI。
 
-    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add ./dsh-prompt-assist-0.3.0.tgz
+    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add ./dsh-prompt-assist-0.4.0.tgz
 
 **Web 版** 将 desktop 改为 web，之后启动相应 Web 实例。通常只需安装到实际使用的配置。
+
+**旧试用包** dsh-prompt-optimizer 和本项目使用不同包名，升级前请确认旧包来源，避免同时启用两份插件。
 
 **卸载** 退出相应实例后运行以下命令。
 
@@ -91,7 +110,21 @@ macOS 用户若终端找不到 dsh，可用应用内的 CLI。
 
 ## 开发与测试
 
+使用 Node.js 24.9 或更高版本，在源码目录运行以下命令生成安装包。
+
+    npm pack --ignore-scripts
+
 - client.js 负责界面、上下文选取、候选排序、渲染差异和全局设置。
-- index.js 提供预览和统计接口。单独预测或续写的服务端超时为 12 秒，包含改写时为 35 秒。
+- index.js 提供预览、记忆和统计接口。单独预测或续写的服务端超时为 12 秒，包含改写时为 35 秒。
+- memory.js 在宿主上选择记忆摘要并处理同步确认。auto-memory.js 提供可选的兼容适配器。
 - policy.js 定义编辑指令、上下文过滤与候选校验。usage.js 管理按日统计、并发预留和结算。
 - 在源码目录运行 npm test。单元测试使用模拟服务，无需联网。
+
+### 接入其他记忆来源
+
+宿主插件可以用 Cordis 的 ctx.provide('promptAssistMemory', provider) 发布服务。这个服务名由 Prompt Assist 定义。已注册的来源优先，未注册时尝试内置兼容适配器。不会扫描磁盘寻找其他插件的数据库。来源失效时不自动切换到另一个已授权范围。
+
+- id 是稳定唯一的来源标识，使用 1 至 80 个英文字母、数字、点、下划线或短横线。label 为界面名称。新来源请勿复用内置标识 auto-memory。
+- access({sessionId, cwd, signal}) 异步返回 {mode, userEnabled}，mode 支持 default、workspace、off。只有明确返回 userEnabled 为 true 且会话为 default 时才可使用用户层。
+- list({sessionId, cwd, signal, user, project}) 只返回已获准且有效的摘要数组。每项包含 scope、type、text。用户层 scope 为 user，type 使用 user 或 feedback。项目层 scope 为 project，type 使用 project、feedback 或 reference，并须附带与当前目录精确匹配的 cwd。来源应自行执行访问控制并排除无效记录。支持取消信号。常规读取超过 900 毫秒时本次忽略记忆。
+- 只读来源不需要写入方法。支持同步时同时实现 readStyle({sessionId, cwd, signal}) 和 writeStyle({sessionId, cwd, signal, record})，仅访问用户层固定条目 dsh-prompt-assist-style。不存在时 readStyle 返回 null，读取失败应抛错。已有条目需回传 name、title、type、description、body 和 disabled。写入成功返回 true，随后插件会回读核对。具体实现可参考 auto-memory.js。
