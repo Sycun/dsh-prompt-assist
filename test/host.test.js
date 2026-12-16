@@ -24,7 +24,7 @@ const { apply } = await import('../index.js')
 hook.deregister()
 
 const draft = '帮我把这个会议记录整理一下，整理成 3 条要点。'
-const rewrite = '请把会议记录整理成 3 条要点。'
+const rewrite = '【任务目标】\n提炼会议记录的核心内容。\n\n【处理方法】\n归纳讨论主题，区分结论与待确认事项。\n\n【交付要求】\n整理成 3 条要点。'
 const value = { draft, provider: 'test-provider', model: 'test-model' }
 const answer = JSON.stringify({ intent: '整理记录', rewrite })
 const piece = (index, type, text) => ({ type: 'block-end', index, block: { type, text } })
@@ -171,7 +171,7 @@ test('complete 可仅按当前输入预测，无全稿改写', async () => {
 
 test('both 用同一次模型调用独立返回改写和原文后缀', async () => {
   const original = '帮我帮我整理会议记录'
-  const suggestion = { intent: '整理记录', rewrite: '请整理会议记录', suffix: '中的待办事项。' }
+  const suggestion = { intent: '整理记录', rewrite: rewrite.replace('3 条要点', '简明的要点'), suffix: '中的待办事项。' }
   const { post, calls } = fixture([piece(0, 'text', JSON.stringify(suggestion)), stop])
   const payload = { mode: 'both', draft: original, history }
   assert.deepEqual(await (await post({ ...value, ...payload })).json(), { status: 'ready', ...suggestion })

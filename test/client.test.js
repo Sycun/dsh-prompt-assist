@@ -25,13 +25,17 @@ function desktop(storage = new Map()) {
   const requests = []
   const cleanup = []
   let plugin
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useSyncExternalStore: (_, get) => get(),
+  }
   const document = {
     baseURI: 'https://local.invalid/', createElement: () => ({ remove() {} }), head: { appendChild() {} },
     addEventListener() {}, removeEventListener() {}, hasFocus: () => true,
   }
   runInNewContext(source, {
     window: {
-      __ModuleLoader__: { load({ factory }) { plugin = factory(() => ({})) } },
+      __ModuleLoader__: { load({ factory }) { plugin = factory(() => react) } },
       localStorage,
       addEventListener(name, fn) { if (name === 'storage') listeners.add(fn) },
       removeEventListener(name, fn) { if (name === 'storage') listeners.delete(fn) },
@@ -58,7 +62,7 @@ function desktop(storage = new Map()) {
   plugin.apply({
     uiConversation: { userText: { createEvaluator: () => ({ text }) => text.includes('示例敏感标记') ? [{ id: 'secret' }] : [] } },
     effect(fn) { cleanup.push(fn()) },
-    slots: { inject(name, fn) { fn() }, register({ name, inject }) { slots[name] = inject } },
+    slots: { inject(name, fn) { fn() }, register({ name, inject }, Component) { slots[name] = { inject, Component } } },
     sessions: { scope: id => ({ get: () => ({ input: { for: () => sessions.get(id).shell } }) }) },
     modelDirectories: { directoryFor: id => ({ store: sessions.get(id).directory }) },
   })
@@ -67,10 +71,12 @@ function desktop(storage = new Map()) {
     const directory = store({ current: { provider: 'p', model: 'm' }, routable: true })
     const shell = { state, canInsertReferences: () => true, focus() {} }
     sessions.set(id, { shell, directory })
-    const ctrl = slots['conversation.input.left'](id).optimizer
-    assert.equal(ctrl, slots['conversation.input.dock'](id).optimizer)
+    const ctrl = slots['conversation.input.left'].inject(id).optimizer
+    const dock = slots['conversation.input.dock']
+    assert.equal(ctrl, dock.inject(id).optimizer)
+    const preview = inputActions => dock.Component({ optimizer: ctrl, inputActions })
     const leave = ctrl.subscribe(() => {})
-    return { ctrl, shell, state, directory, requests, leave }
+    return { ctrl, shell, state, directory, requests, leave, preview }
   }
   return {
     mount, requests, storage, localStorage, document,
@@ -998,6 +1004,82 @@ test('学习默认关闭，主动开启后仅记录聚合数值，采纳三次�
   ui.ctrl.clearProfile()
   assert.ok(Object.values(JSON.parse(ui.app.storage.get(profileKey))).every(x => x === 0))
   assert.equal((await ask()).style, undefined)
+})
+
+// Render the registered dock with a small React double. Inspect the actual
+// text nodes and invoke the same button handlers used by the desktop client.
+function readPreview(ui) {
+  const root = ui.preview(ui.actions)
+  function elements(node) {
+    return node?.children ? [node, ...node.children.flatMap(elements)] : []
+  }
+  const all = elements(root)
+  const body = all.find(node => node.props.role === 'status')
+  const text = node => typeof node === 'string' ? node : node.children.map(text).join('')
+  const click = label => {
+    const button = all.find(node => node.type === 'button' && text(node) === label)
+    assert.ok(button, '缺少按钮 ' + label)
+    button.props.onClick()
+  }
+  return { body: text(body), parts: elements(body).slice(1), click }
+}
+
+test('优化先显示完整成稿，切换差异不改草稿，采用时原样写入多行正文', async () => {
+  const original = '请把会议记录整理一下，列出结论和下周安排。'
+  const result = '【任务目标】\n整理会议记录。\n\n【处理方法】\n区分结论和待办。\n\n【交付要求】\n- 列出结论。\n- 列出下周安排。'
+  const ui = composer(original)
+  const run = ui.ctrl.run()
+  ui.requests[0].finish(result)
+  await run
+  const clean = readPreview(ui)
+  assert.equal(clean.body, result)
+  assert.deepEqual(clean.parts.map(node => node.type), ['strong', 'strong', 'strong'])
+  clean.click('查看差异')
+  const comparison = readPreview(ui)
+  const without = tag => comparison.parts.filter(node => node.type !== tag).map(node => node.children.join('')).join('')
+  assert.equal(without('ins'), original)
+  assert.equal(without('del'), result)
+  comparison.click('查看成稿')
+  assert.equal(readPreview(ui).body, result)
+  assert.deepEqual(ui.insertions, [])
+  assert.equal(ui.requests.length, 1)
+  readPreview(ui).click('采用')
+  assert.deepEqual(ui.insertions, [{ text: result, start: 0, end: original.length, draftRev: 12 }])
+  assert.equal(ui.preview(ui.actions), null)
+})
+
+test('同一原文再次优化仍从净稿开始，英文标题和换行保留，差异模式也可保留原文', async () => {
+  const ui = composer('Summarize the notes.')
+  const result = '[Task]\r\nSummarize the notes.\r\n\r\n[Approach]\r\nPreserve [names] and <tags>.\r\n\r\n[Deliverable]\r\nKey points.'
+  for (let i = 0; i < 2; i++) {
+    const run = ui.ctrl.run()
+    ui.requests[i].finish(result)
+    await run
+    const clean = readPreview(ui)
+    assert.equal(clean.body, result)
+    assert.deepEqual(clean.parts.map(node => node.children.join('')), ['[Task]', '[Approach]', '[Deliverable]'])
+    clean.click('查看差异')
+  }
+  readPreview(ui).click('保留原文')
+  assert.deepEqual(ui.insertions, [])
+  assert.equal(ui.preview(ui.actions), null)
+})
+
+test('同时返回续写和优化时先显示成稿，差异视图采用全文不会附加灰字', async () => {
+  const original = '请整理昨天的会议记录'
+  const result = '【任务目标】\n整理昨天的会议记录。\n\n【处理方法】\n按主题归纳。\n\n【交付要求】\n列出讨论要点。'
+  const ui = autoComposer([])
+  ui.state.update({ draft: original, draftRev: 13 })
+  ui.app.tick()
+  assert.equal(ui.requests[0].payload.mode, 'both')
+  ui.requests[0].reply({ status: 'ready', rewrite: result, intent: '整理', suffix: '里的待办事项。' })
+  await flush()
+  assert.equal(readPreview(ui).body, result)
+  assert.equal(ghostText(ui), '里的待办事项。')
+  ui.handlers.get('blur')()
+  readPreview(ui).click('查看差异')
+  readPreview(ui).click('采用')
+  assert.deepEqual(ui.insertions, [{ text: result, start: 0, end: original.length, draftRev: 13 }])
 })
 
 test('学习只把成功写回的全文优化计入采纳，保留或写入失败不计', async () => {

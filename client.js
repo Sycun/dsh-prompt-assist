@@ -10,9 +10,9 @@ window.__ModuleLoader__.load({
       storage: '暂时无法记录用量，本次已暂停。请检查本地存储后重试。',
       missing: '选定的预测模型不可用。请在设置里更换，或选「跟随当前会话」。',
       uncertain: '暂时无法判断下一步。可以先写几个字，再试试续写。',
-      loading: '正在识别意图并整理表达…',
-      keep: '建议保留原文。当前表述已清楚，或需要更多上下文才能改写。',
-      changed: '改写可能改变原意或遗漏关键内容，已保留原文。',
+      loading: '正在梳理任务目标、处理方法和交付要求…',
+      keep: '已保留原文。如需进一步优化，可补充任务对象或目标。',
+      changed: '优化结果可能改变原意或遗漏关键要求，已保留原文。',
       input: '请检查草稿或设置是否含敏感信息，草稿应为 4000 字符以内的普通文本。',
       rich: '含附件、引用或命令的草稿不参与优化，以免丢失内容。',
       locked: '输入框暂时不可编辑，原文已保留。',
@@ -541,7 +541,7 @@ window.__ModuleLoader__.load({
             cached: !!data?.cached, reference }
           if (valid && data.status === 'ready' && mode !== 'next' && mode !== 'complete' &&
               typeof data.rewrite === 'string' && data.rewrite.trim() && typeof data.intent === 'string') {
-            show('ready', { ...extra, original: input.draft, intent: data.intent, text: data.rewrite })
+            show('ready', { ...extra, original: input.draft, intent: data.intent, text: data.rewrite, diff: false })
             preference.record('shown')
           } else if (suffix && away) {
             paused = { preview: extra, expires: Date.now() + 60000, shown: false }
@@ -570,6 +570,11 @@ window.__ModuleLoader__.load({
         if (!snapshot.suffix || candidates?.length < 2 || !atEnd(shell.state.getSnapshot())) return
         const next = (index + candidates.length + step) % candidates.length
         show(snapshot.status, { ...snapshot, index: next, suffix: candidates[next] })
+      }
+      function toggleDiff() {
+        if (snapshot.status !== 'ready') return
+        snapshot = { ...snapshot, diff: !snapshot.diff }
+        publish()
       }
       function adopt(target, append = false) {
         const preview = snapshot
@@ -679,7 +684,7 @@ window.__ModuleLoader__.load({
         if (options.route && !modelChoices(directory).some(m => m.route === options.route)) return false
         return preference.set('options', options)
       }
-      return { get, subscribe, run, close, settings, cycle, saveOptions, directory, sessionId,
+      return { get, subscribe, run, close, settings, cycle, toggleDiff, saveOptions, directory, sessionId,
         saveMemory: grants => preference.set('memory', permissions(grants)), toggleLearn: () => toggle('learn'),
         clearProfile: () => preference.set('profile', counts()), toggleAuto: () => toggle('auto'),
         toggleTab: () => toggle('tab'), toggleContext: () => toggle('context'), adopt, bind, setNodes }
@@ -943,7 +948,7 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', key: i, 'aria-pressed': page === i, onClick: () => select(i) }, label))),
         h('div', { className: 'dpa-scroll' }, h('fieldset', { disabled: busy },
           page === 0 && h(React.Fragment, null,
-            option('全局自动预览', auto, ctrl.toggleAuto, '回答结束后自动预测下一句。输入满 2 字可续写，满 6 字可预览改写。'),
+            option('全局自动预览', auto, ctrl.toggleAuto, '回答结束后自动预测下一句。输入满 2 字可续写，满 6 字可预览优化结果。'),
             option('Tab 智能补全', tab, ctrl.toggleTab, '按一次 Tab 采纳灰字。没有灰字时，空框按 Tab 可手动预测。'),
             option('结合当前会话', context, ctrl.toggleContext, '优先参考最近的用户要求，最多 6 条正文。关闭后暂停引用记忆和空框预测。'),
             option('学习输入偏好', learn, ctrl.toggleLearn, '只记录采纳统计。可在「规则与偏好」中查看或清空。'),
@@ -955,10 +960,10 @@ window.__ModuleLoader__.load({
               ]),
               field('候选数量', 'select', input('count', Number), [1, 2, 3].map(n => choice(n, '最多 ' + n + ' 条'))),
               field('停笔延迟', 'select', input('delay', Number), [800, 1200, 1800, 2500, 4000].map(n => choice(n, n / 1000 + ' 秒')))),
-            h('div', { className: 'dpa-note' }, '预测、续写及随附改写使用预测模型，单独改写使用会话模型。草稿和启用的上下文将发给对应模型，空框预测也可能计费。')),
+            h('div', { className: 'dpa-note' }, '预测、续写及同时生成的优化结果使用预测模型。单独优化使用会话模型。草稿和启用的上下文将发给对应模型，空框预测也可能计费。')),
           page === 1 && h(React.Fragment, null,
-            field('自定义改写规则', 'textarea', { ...input('rules'), rows: 2, maxLength: 600,
-              placeholder: '例如，保留我的口吻，先写目标再写限制。最多 600 字。' }),
+            field('自定义优化规则', 'textarea', { ...input('rules'), rows: 2, maxLength: 600,
+              placeholder: '例如，先说明目标，分条列出处理方法和交付要求。最多 600 字。' }),
             field('保护术语', 'textarea', { ...input('terms'), rows: 2, placeholder: '每行一个，最多 32 个，每个不超过 64 字。' }),
             h('div', null, '规则和术语保存在本机并随相关请求发给模型。请勿填写密钥或私人信息。'),
             h('div', { className: 'dpa-learning dpa-note' },
@@ -1011,31 +1016,37 @@ window.__ModuleLoader__.load({
       add('span', left.slice(left.length - end).join(''))
       return parts
     }
+    // Highlight standalone section labels without parsing markup or replacing
+    // any whitespace. Copying the preview should yield the exact accepted text.
+    function cleanPreview(text) {
+      return text.split(/^(【\p{Script=Han}{1,20}】|\[\p{L}[\p{L}\p{M} &/-]{0,39}\])$/mu)
+        .map((part, i) => i % 2 ? h('strong', { key: i }, part) : part)
+    }
     function Preview({ optimizer: ctrl, inputActions }) {
       const state = React.useSyncExternalStore(ctrl.subscribe, ctrl.get)
-      const { status, intent, text, original, inline, cached } = state
-      const [diff, compare] = React.useState(true)
+      const { status, intent, text, original, inline, cached, diff } = state
       if (status === 'idle' || status === 'ghost' || (status === 'loading' && inline)) return null
       const settings = status === 'setup'
       const ready = status === 'ready'
       const busy = status === 'loading'
-      const toggle = diff ? '仅看结果' : '查看差异'
+      const toggle = diff ? '查看成稿' : '查看差异'
       return h('section', { className: 'dpa-panel', 'aria-label': '提示词优化',
         onKeyDown: e => { if (e.key === 'Escape') { e.stopPropagation(); ctrl.close() } } },
         h('div', { className: 'dpa-heading' },
-          spark(), h('strong', null, ready ? '改写建议' : settings ? '提示词优化设置' : '提示词优化'),
+          spark(), h('strong', null, ready ? '优化结果' : settings ? '提示词优化设置' : '提示词优化'),
           intent && h('span', { className: 'dpa-intent', title: intent }, cached ? '已复用 · ' : '意图 · ', intent),
-          h('span', { style: { flex: 1 } }),
-          ready && button(toggle, () => compare(!diff), 'dpa-plain', toggle),
-          ready && button('保留原文', ctrl.close, 'dpa-plain', '保留原文'),
-          ready && button('采用改写', () => ctrl.adopt(inputActions), 'dpa-apply', '采用'),
+          !ready && h('span', { style: { flex: 1 } }),
+          ready && h('div', { className: 'dpa-actions' },
+            button(toggle, ctrl.toggleDiff, 'dpa-plain', toggle),
+            button('保留原文', ctrl.close, 'dpa-plain', '保留原文'),
+            button('采用优化结果', () => ctrl.adopt(inputActions), 'dpa-apply', '采用')),
           busy && button('取消本次优化', ctrl.close, 'dpa-plain', '取消'),
           ['budget','missing'].includes(status) && button('打开设置', ctrl.settings, 'dpa-plain', '打开设置'),
           !ready && !busy && button('关闭', ctrl.close, 'dpa-close', icon('m6 6 12 12M18 6 6 18'))),
         state.reference && h('span', { className: 'dpa-reference' }, state.reference),
         settings ? h(Settings, { ctrl, state }) :
-        h('div', { role: 'status', className: ready ? 'dpa-suggestion' + (diff ? ' dpa-diff' : '') : 'dpa-info', dir: 'auto' },
-          !ready ? messages[status] : !diff ? text :
+        h('div', { key: diff ? 'diff' : status, role: 'status', className: ready ? 'dpa-suggestion' + (diff ? ' dpa-diff' : '') : 'dpa-info', dir: 'auto' },
+          !ready ? messages[status] : !diff ? cleanPreview(text) :
             diffParts(original, text).map(({ tag, text }, i) => h(tag, { key: i }, text))))
     }
     const css = `
@@ -1052,14 +1063,16 @@ window.__ModuleLoader__.load({
     .dpa-tools .dpa-accept{padding:0 3px 0 5px;font-size:12px}
     .dpa-accept kbd{border:1px solid currentColor;border-radius:4px;padding:0 3px;font:500 11px/16px system-ui}
     .dpa-panel{box-sizing:border-box;flex:none;display:flex;flex-direction:column;gap:7px;margin:0 auto;width:calc(100% - 2 * var(--dsh-composer-side-clearance,16px));max-width:var(--dsh-composer-card-max-width,840px);padding:10px 14px 12px;border-radius:16px;border:1px solid var(--border);background:var(--dsw-specific-menu,Canvas);box-shadow:0 2px 8px #00000008;font-size:13px;line-height:20px}
-    .dpa-heading{display:flex;align-items:center;min-width:0;gap:6px}
+    .dpa-heading{display:flex;align-items:center;min-width:0;flex-wrap:wrap;gap:6px}
+    .dpa-actions{display:flex;flex-wrap:wrap;gap:4px;margin-inline-start:auto}
     .dpa-heading>svg{flex:none;color:var(--accent)}
     .dpa-heading strong{flex:none;color:var(--dsw-alias-label-primary,CanvasText);font-weight:600}
-    .dpa-intent{margin-inline-start:6px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+    .dpa-intent{flex:1 1 96px;margin-inline-start:6px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
     .dpa-panel .dpa-close{width:26px;padding:0}
     .dpa-panel .dpa-apply{background:var(--dsw-alias-button-info-fill,var(--accent));color:var(--dsw-alias-label-on-color,#fff);padding:0 14px}
     .dpa-panel .dpa-apply:hover{background:var(--dsw-alias-button-info-hover,var(--accent))}
-    .dpa-suggestion{white-space:pre-wrap;overflow:auto;max-height:min(24vh,220px);overflow-wrap:anywhere;user-select:text;color:var(--dsw-alias-label-primary,CanvasText);font-size:14px;line-height:1.65}
+    .dpa-suggestion{white-space:pre-wrap;overflow:auto;max-height:min(38vh,380px);overscroll-behavior:contain;overflow-wrap:anywhere;user-select:text;color:var(--dsw-alias-label-primary,CanvasText);font-size:14px;font-weight:400;line-height:1.65}
+    .dpa-suggestion strong{font-weight:600}
     .dpa-pager{display:inline-flex;align-items:center;font-size:11px;font-variant-numeric:tabular-nums}
     .dpa-tools .dpa-pager button{padding:0;width:18px}
     .dpa-diff del{background:#ec575321;text-decoration:line-through;text-decoration-color:#e45d52}

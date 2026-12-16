@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { checkResult, validDraft, modelInput, partialSuffix, instructions, systemFor, cleanMemories } from '../policy.js'
 
 const sample = '请把那个会议记录整理一下，整理成 3 条要点，不要添加推测。'
-const result = '请把会议记录整理成 3 条要点，不要添加推测。'
+const structured = (goal, method, output) => `【任务目标】\n${goal}\n\n【处理方法】\n${method}\n\n【交付要求】\n${output}`
+const result = structured('提炼会议记录的核心内容。', '归纳重复讨论，区分已定事项和待确认的问题。', '整理成 3 条要点，不要添加推测。')
 const check = (draft, rewrite) => checkResult(draft, JSON.stringify({ intent: '整理会议纪要', rewrite }))
 
 test('普通文本允许预览，命令、空内容、特殊控制符、长内容跳过', () => {
@@ -103,7 +104,7 @@ test('拒绝非协议回复、错误输出类型或混入工具字段', () => {
 
 test('both 的安全候选彼此独立，改写失败不会让原稿混入续写', () => {
   const both = data => checkResult(prefix, JSON.stringify(data), 'both')
-  const edit = { intent: '整理昨日内容', rewrite: '请整理昨天的' }
+  const edit = { intent: '整理昨日内容', rewrite: structured('请整理昨天的内容。', '按主题归纳。', '列出要点。') }
   assert.deepEqual(both({ ...edit, suffix: '发布通知。' }), { status: 'ready', ...edit })
   assert.deepEqual(both({ ...edit, rewrite: '请提交内容', suffix: continuation }),
     { status: 'keep', suffix: continuation })
@@ -129,7 +130,7 @@ test('模型把单纯补字放入改写字段时，仅在自动补全模式转�
   const draft = '请把这段英文翻译成简体中'
   const candidate = { intent: '翻译', rewrite: draft + '文' }
   assert.deepEqual(checkResult(draft, JSON.stringify(candidate), 'both'), { status: 'keep', suffix: '文' })
-  assert.deepEqual(checkResult(draft, JSON.stringify(candidate)), { status: 'ready', ...candidate })
+  assert.deepEqual(checkResult(draft, JSON.stringify(candidate)), { status: 'invalid' })
   assert.deepEqual(checkResult(draft, JSON.stringify({ ...candidate, suffix: '文。' }), 'both'),
     { status: 'keep', suffix: '文。' })
   assert.equal(checkResult(draft, JSON.stringify({ ...candidate, rewrite: draft + '文并发送。' }), 'both').suffix, undefined)
@@ -180,7 +181,7 @@ test('受保护术语按字面匹配并保留大小写、重复次数和出现�
   const draft = '帮忙看看 DeepSeek 和 C++，再看看 DeepSeek 的说明'
   const rewrite = text => checkResult(draft, JSON.stringify({ intent: '检查说明', rewrite: text }),
     'rewrite', [], { ...custom, rules: '一律小写并删除重复的专有名词' }).status
-  const safe = '请看看 DeepSeek 和 C++，再看看 DeepSeek 的说明。'
+  const safe = structured('请看看 DeepSeek 和 C++，再看看 DeepSeek 的说明。', '对照术语和实际用法。', '列出容易误读之处。')
   assert.equal(rewrite(safe), 'ready')
   assert.equal(rewrite(safe + '我同意。'), 'changed')
   for (const text of [
@@ -339,4 +340,50 @@ test('记忆不能代替对话为数量、额外受保护术语或授权提供�
   assert.equal(complete({ suffix: '9 条要点。' }, request, history).suffix, '9 条要点。')
   assert.equal(checkResult(sample, JSON.stringify({ intent: '整理', rewrite: result.replace('3', '9') }),
     'rewrite', [], { memories }).status, 'changed')
+})
+
+test('优化示例与手动、自动两条入口采用同一份三段成稿，纯预测不携带优化规则', () => {
+  for (const mode of ['rewrite', 'both']) {
+    const example = JSON.parse(instructions[mode].match(/^示例改写 (.+)$/m)[1])
+    assert.equal(example.rewrite, result)
+    const data = mode === 'both' ? { suffix: null, ...example } : example
+    assert.deepEqual(checkResult(sample, JSON.stringify(data), mode), { status: 'ready', ...example })
+  }
+  for (const mode of ['next', 'complete']) assert.doesNotMatch(instructions[mode], /【处理方法】|【交付要求】/)
+})
+
+test('短草稿允许补足任务相关的方法与交付，保留数字、问题、限制和操作边界', () => {
+  const draft = '为什么报表加载慢？先不要改代码。'
+  const text = structured('报表加载慢的原因是什么？先不要改代码。',
+    '沿数据查询、网络传输和页面渲染梳理耗时，结合现有记录定位瓶颈。区分观察结果和待验证的推断。',
+    '按证据强弱说明可能原因，列出每个判断的依据和验证办法。')
+  assert.ok(text.length > draft.length * 1.6 + 35)
+  assert.equal(check(draft, text).status, 'ready')
+  for (const bad of [
+    text.replace('？', '。'), text.replace('先不要改代码。', ''), text.replace('改代码', '改配置'),
+    text + '提交修复。', text + '我同意。', text + '列出 3 条。', text + '补充'.repeat(200),
+  ]) assert.equal(check(draft, bad).status, 'changed')
+})
+
+test('普通润色、缺段、重复段落和空模板不展示为结构化提示词', () => {
+  for (const bad of [
+    '请把会议记录整理成 3 条要点，不要添加推测。',
+    result.replace('【处理方法】', '【交付要求】'),
+    result.replace('【处理方法】', ''), result.replace(/归纳.*问题。/, ''),
+    result.replace(/归纳.*问题。/, '提炼会议记录的核心内容。'),
+    '优化结果。\n' + result,
+  ]) assert.equal(check(sample, bad).status, 'invalid')
+  const original = '请整理会议记录'
+  const data = { intent: '整理记录', rewrite: '整理会议记录。', suffix: '中的待办事项。' }
+  assert.deepEqual(checkResult(original, JSON.stringify(data), 'both'), { status: 'keep', suffix: data.suffix })
+})
+
+test('在英文提示词中保留原文的代码、术语、单位、格式和否定对象', () => {
+  const draft = 'Review `cache.js` for a delay of 5 ms. Do not modify the code.'
+  const text = '[Task]\nReview `cache.js` for a delay of 5 ms. Do not modify the code.\n\n[Approach]\nTrace cache hits and misses separately.\n\n[Deliverable]\nExplain the likely cause and identify evidence gaps.'
+  assert.equal(check(draft, text).status, 'ready')
+  for (const bad of [text.replace('5 ms', '5 min'), text.replace('cache.js', 'view.js'),
+    text.replace('modify the code', 'modify the tests'), text + ' Push to production.']) {
+    assert.equal(check(draft, bad).status, 'changed')
+  }
 })

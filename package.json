@@ -1,7 +1,7 @@
 {
   "name": "dsh-prompt-assist",
-  "version": "0.5.2",
-  "description": "结合 DSH 当前会话自动显示下一句或半句续写，按一次 Tab 采纳灰字，也可预览整段改写。",
+  "version": "0.6.0",
+  "description": "把草稿优化为包含目标、方法和交付要求的结构化提示词。在 DSH 中自动预览下一句或半句续写，按 Tab 采纳灰字。",
   "type": "module",
   "main": "./index.js",
   "icon": "./icon.svg",
