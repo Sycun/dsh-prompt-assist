@@ -160,6 +160,7 @@ test('next 仅提交当前会话的有界文本，历史只作为数据，禁止
   assert.ok(call.maxTokens <= 512)
   assert.match(call.system, /不回答问题/)
   assert.match(call.system, /下一句/)
+  assert.doesNotMatch(call.system, /\brewrite\b/)
 })
 
 test('complete 可仅按当前输入预测，无全稿改写', async () => {
@@ -167,6 +168,7 @@ test('complete 可仅按当前输入预测，无全稿改写', async () => {
   const data = { mode: 'complete', draft: '请把讨论整理成会议纪' }
   assert.deepEqual(await (await post({ ...value, ...data })).json(), { status: 'keep', suffix: '要。' })
   assert.deepEqual(JSON.parse(calls[0].messages[0].content[0].text), data)
+  assert.doesNotMatch(calls[0].system, /\brewrite\b/)
 })
 
 test('both 用同一次模型调用独立返回改写和原文后缀', async () => {
@@ -185,7 +187,7 @@ test('rewrite 显式提供历史时允许参考上下文，同时保持旧版响
   assert.deepEqual(await (await post({ ...value, mode: 'rewrite', history })).json(),
     { status: 'ready', intent: '整理记录', rewrite })
   assert.deepEqual(JSON.parse(calls[0].messages[0].content[0].text), { mode: 'rewrite', draft, history })
-  assert.match(calls[0].system, /可参考 history/)
+  assert.match(calls[0].system, /history/)
   await post({ ...value, history })
   assert.deepEqual(JSON.parse(calls[1].messages[0].content[0].text), { mode: 'rewrite', draft, history })
   await post({ ...value, mode: 'rewrite', history: [] })
@@ -674,7 +676,35 @@ test('记忆摘要和附加系统约束纳入预算，预算耗尽后仍允许�
   await f.dispose()
 })
 
-test('真实协议形状下手动与自动都在一次调用内选出安全的补充句，返回相同的三段净稿', async () => {
+for (const mode of ['rewrite', 'both']) test(`${mode} 使用提示词专家指令，一次调用保留自然段落和自定义要求`, async t => {
+  const draft = '帮我润色读书会邀请函，分成两段，语气亲切些'
+  const rules = '用自然段，保留邀请的口吻。'
+  const suggestion = {
+    intent: '润色读书会邀请函',
+    rewrite: '请把读书会邀请函润色成两段，语气亲切自然。\n\n开头点明活动主题，结尾用简短的邀请语呼应主题。',
+  }
+  const stream = mode === 'both'
+  const raw = JSON.stringify(stream ? { suffix: null, ...suggestion } : suggestion)
+  const f = fixture([{ type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: raw }, piece(0, 'text', raw), stop])
+  t.after(f.dispose)
+  const response = await f.post({ ...value, draft, rules, scope, ...(stream && { mode, stream, count: 3 }) })
+  const frames = stream ? await events(response) : [await response.json()]
+  assert.equal(frames.length, 1)
+  const [{ stats, cached, ...result }] = frames
+  assert.deepEqual(result, { ...(stream && { type: 'done' }), status: 'ready', ...suggestion })
+  assert.equal(stats.requests, 1)
+  assert.equal(cached, false)
+  assert.equal(f.calls.length, 1)
+  const [call] = f.calls
+  assert.match(call.system, /提示词/)
+  assert.match(call.system, /专家/)
+  assert.doesNotMatch(call.system, /\b(?:methods|deliverables)\b/)
+  assert.ok(!call.system.includes(rules))
+  assert.deepEqual(modelData(call), { draft, rules, ...(stream && { mode, count: 3 }) })
+})
+
+test('兼容旧版模型回包，手动与自动都在一次调用内选出安全的补充句', async () => {
   const model = {intent:'整理记录', rewrite:draft, methods:['直接发给同事并发布。','归纳各议题的结论。'], deliverables:['逐条简述依据。']}
   const expected = '【任务目标】\n' + draft + '\n\n【处理方法】\n归纳各议题的结论。\n\n【交付要求】\n逐条简述依据。'
   for (const mode of ['rewrite','both']) {
@@ -682,7 +712,5 @@ test('真实协议形状下手动与自动都在一次调用内选出安全的�
     const { post, calls } = fixture([piece(0,'text',raw),stop])
     assert.deepEqual(await (await post({ ...value, mode })).json(), {status:'ready',intent:model.intent,rewrite:expected})
     assert.equal(calls.length, 1)
-    assert.match(calls[0].system, /methods/)
-    assert.match(calls[0].system, /deliverables/)
   }
 })

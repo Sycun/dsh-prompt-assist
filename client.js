@@ -10,9 +10,9 @@ window.__ModuleLoader__.load({
       storage: '暂时无法记录用量，本次已暂停。请检查本地存储后重试。',
       missing: '选定的预测模型不可用。请在设置里更换，或选「跟随当前会话」。',
       uncertain: '暂时无法判断下一步。可以先写几个字，再试试续写。',
-      loading: '正在梳理任务目标、处理方法和交付要求…',
+      loading: '正在优化提示词…',
       keep: '已保留原文。如需进一步优化，可补充任务对象或目标。',
-      changed: '优化结果可能改变原意或遗漏关键要求，已保留原文。',
+      changed: '改写可能改变原意。已保留原文，可重新优化。',
       input: '请检查草稿或设置是否含敏感信息，草稿应为 4000 字符以内的普通文本。',
       rich: '含附件、引用或命令的草稿不参与优化，以免丢失内容。',
       locked: '输入框暂时不可编辑，原文已保留。',
@@ -551,7 +551,7 @@ window.__ModuleLoader__.load({
             preference.record('shown')
           } else if (valid && next && !automatic) {
             show('uncertain')
-          } else if (valid && automatic && inline) {
+          } else if (automatic && response.ok && (data?.status === 'changed' || (valid && inline))) {
             show('idle')
           } else if (valid && typeof data.intent === 'string') {
             show('keep', { intent: data.intent, reference })
@@ -963,7 +963,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'dpa-note' }, '预测、续写及同时生成的优化结果使用预测模型。单独优化使用会话模型。草稿和启用的上下文将发给对应模型，空框预测也可能计费。')),
           page === 1 && h(React.Fragment, null,
             field('自定义优化规则', 'textarea', { ...input('rules'), rows: 2, maxLength: 600,
-              placeholder: '例如，先说明目标，分条列出处理方法和交付要求。最多 600 字。' }),
+              placeholder: '例如，日常提问保留我的语气，写工作总结时用正式、简练的自然段。最多 600 字。' }),
             field('保护术语', 'textarea', { ...input('terms'), rows: 2, placeholder: '每行一个，最多 32 个，每个不超过 64 字。' }),
             h('div', null, '规则和术语保存在本机并随相关请求发给模型。请勿填写密钥或私人信息。'),
             h('div', { className: 'dpa-learning dpa-note' },

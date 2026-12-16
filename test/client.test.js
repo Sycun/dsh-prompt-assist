@@ -1024,16 +1024,68 @@ function readPreview(ui) {
   return { body: text(body), parts: elements(body).slice(1), click }
 }
 
-test('优化先显示完整成稿，切换差异不改草稿，采用时原样写入多行正文', async () => {
+test('停笔优化未通过校验时静默收起临时灰字，主动优化仍提示保留原文并可重试', async () => {
+  const ui = autoComposer([])
+  const draft = '请按三个方向整理工作总结'
+  ui.state.update({ draft, draftRev: 13 })
+  ui.app.tick()
+  assert.equal(ui.requests[0].payload.mode, 'both')
+  const stream = ui.requests[0].stream()
+  stream.enqueue(delta('的主要内容。'))
+  await flush()
+  assert.equal(ghostText(ui), '的主要内容。')
+  stream.enqueue(done(null, { status: 'changed' }))
+  stream.close()
+  await flush()
+  assert.equal(ui.ctrl.get().status, 'idle')
+  assert.equal(ui.preview(ui.actions), null)
+  assert.equal(ghostText(ui), null)
+  assert.equal(ui.press(), false)
+  assert.equal(ui.press('Enter'), false)
+
+  const manual = ui.ctrl.run()
+  ui.requests[1].reply({ status: 'changed' })
+  await manual
+  assert.match(readPreview(ui).body, /已保留原文.*重新优化/)
+  const retry = ui.ctrl.run()
+  assert.equal(ui.requests[2].payload.draft, draft)
+  ui.requests[2].finish('请将工作总结按三个方向归纳整理。')
+  await retry
+  assert.equal(readPreview(ui).body, '请将工作总结按三个方向归纳整理。')
+  assert.deepEqual(ui.insertions, [])
+})
+
+test('关闭续写后自动优化也静默保留原文，模型错误仍可见', async () => {
+  const ui = autoComposer([])
+  ui.ctrl.toggleTab()
+  ui.state.update({ draft: '请帮忙整理上周的工作', draftRev: 13 })
+  ui.app.tick()
+  assert.equal(ui.requests[0].payload.mode, undefined)
+  ui.requests[0].reply({ status: 'changed' })
+  await flush()
+  assert.equal(ui.preview(ui.actions), null)
+  ui.state.update({ draft: '请帮忙整理上周的工作安排', draftRev: 14 })
+  ui.app.tick()
+  ui.requests[1].reply({ status: 'model' })
+  await flush()
+  assert.match(readPreview(ui).body, /模型调用失败/)
+  assert.deepEqual(ui.insertions, [])
+})
+
+for (const [style, result, titles] of [
+  ['一句话', '请从会议记录中提炼结论与下周安排。', 0],
+  ['自然段', '请梳理会议已达成的共识。\n\n再按主题整理下周安排，保留原有的负责人和时间。', 0],
+  ['按任务拟定的标题', '【结论】\n归纳会议共识。\n\n【下周安排】\n按负责人整理后续工作。', 2],
+  ['三段式', '【任务目标】\n整理会议记录。\n\n【处理方法】\n区分结论和待办。\n\n【交付要求】\n- 列出结论。\n- 列出下周安排。', 3],
+]) test(style + '先预览完整成稿，切换差异不改草稿，采用时原样写入正文', async () => {
   const original = '请把会议记录整理一下，列出结论和下周安排。'
-  const result = '【任务目标】\n整理会议记录。\n\n【处理方法】\n区分结论和待办。\n\n【交付要求】\n- 列出结论。\n- 列出下周安排。'
   const ui = composer(original)
   const run = ui.ctrl.run()
   ui.requests[0].finish(result)
   await run
   const clean = readPreview(ui)
   assert.equal(clean.body, result)
-  assert.deepEqual(clean.parts.map(node => node.type), ['strong', 'strong', 'strong'])
+  assert.deepEqual(clean.parts.map(node => node.type), Array(titles).fill('strong'))
   clean.click('查看差异')
   const comparison = readPreview(ui)
   const without = tag => comparison.parts.filter(node => node.type !== tag).map(node => node.children.join('')).join('')

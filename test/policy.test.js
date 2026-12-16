@@ -133,6 +133,10 @@ test('模型把单纯补字放入改写字段时，仅在自动补全模式转�
   assert.deepEqual(checkResult(draft, JSON.stringify(candidate)), { status: 'invalid' })
   assert.deepEqual(checkResult(draft, JSON.stringify({ ...candidate, suffix: '文。' }), 'both'),
     { status: 'keep', suffix: '文。' })
+  for (const tail of ['文，并给出示例。', '文。再补充例句。']) {
+    assert.deepEqual(checkResult(draft, JSON.stringify({ ...candidate, rewrite: draft + tail, suffix: null }), 'both'),
+      { status: 'keep', suffix: '文。' })
+  }
   assert.equal(checkResult(draft, JSON.stringify({ ...candidate, rewrite: draft + '文并发送。' }), 'both').suffix, undefined)
 })
 
@@ -342,14 +346,15 @@ test('记忆不能代替对话为数量、额外受保护术语或授权提供�
     'rewrite', [], { memories }).status, 'changed')
 })
 
-test('优化示例与手动、自动两条入口采用同一份三段成稿，纯预测不携带优化规则', () => {
+test('手动和自动使用同一份专家改写示例，纯预测不携带优化规则', () => {
   for (const mode of ['rewrite', 'both']) {
     const example = JSON.parse(instructions[mode].match(/^示例改写 (.+)$/m)[1])
-    const expected = structured(example.rewrite, example.methods[0], example.deliverables[0])
-    const data = mode === 'both' ? { suffix: null, ...example } : example
-    assert.deepEqual(checkResult(sample, JSON.stringify(data), mode), { status: 'ready', intent: example.intent, rewrite: expected })
+    assert.deepEqual(Object.keys(example), mode === 'both' ? ['suffix', 'intent', 'rewrite'] : ['intent', 'rewrite'])
+    assert.deepEqual(checkResult(sample, JSON.stringify(example), mode),
+      { status: 'ready', intent: example.intent, rewrite: example.rewrite })
+    assert.doesNotMatch(example.rewrite, /【任务目标】|【处理方法】|【交付要求】/)
   }
-  for (const mode of ['next', 'complete']) assert.doesNotMatch(instructions[mode], /【处理方法】|【交付要求】/)
+  for (const mode of ['next', 'complete']) assert.doesNotMatch(instructions[mode], /专家|\brewrite\b/)
 })
 
 test('短草稿允许补足任务相关的方法与交付，保留数字、问题、限制和操作边界', () => {
@@ -365,16 +370,61 @@ test('短草稿允许补足任务相关的方法与交付，保留数字、问�
   ]) assert.equal(check(draft, bad).status, 'changed')
 })
 
-test('普通润色、缺段、重复段落和空模板不展示为结构化提示词', () => {
+test('简单任务、复杂任务和不同语言按需组织成稿，不填固定标题', () => {
+  for (const [original, text] of [
+    [sample, '请把会议记录整理成 3 条要点，不要添加推测。'],
+    ['帮我看看哪个方案合适', '请比较各方案的适用条件、成本和局限，结合现有需求说明推荐理由。'],
+    ['比较这些方案', '请从成本和工期方面比较不同方案的利弊。'],
+    ['润色一下邀请函', '请润色邀请函，语气亲切自然。\n\n【开头】\n点明活动主题。\n\n【结尾】\n用简短的邀请语收束。'],
+    ['Compare the two plans.', 'Compare the two plans in terms of cost, effort and expected benefits.'],
+    ['让这份材料更清楚', '请让这份材料更清楚。\n\n- 将相关信息放在一起，理顺前后关系。'],
+  ]) {
+    for (const mode of ['rewrite', 'both']) {
+      const edit = { intent: '优化表达', rewrite: text }
+      assert.deepEqual(checkResult(original, JSON.stringify(edit), mode), { status: 'ready', ...edit })
+    }
+  }
+})
+
+test('写作请求可以重组背景、复述已有数量和润色语气，但不能篡改要求', () => {
+  const draft = '逐条罗列不太好，能不能换成五段三分的写法，按三个方向展开，参考前两年的简报，首句最好对仗'
+  const text = '请参考前两年的简报，改用“五段三分”的写法，按三个方向展开。\n\n三个方向的首句尽量对仗，行文连贯。'
+  assert.equal(check(draft, text).status, 'ready')
+  assert.equal(check(draft, text.replace('请参考', '能否参考').replace('展开。', '展开？')).status, 'ready')
   for (const bad of [
-    '请把会议记录整理成 3 条要点，不要添加推测。',
+    text.replace('三个方向的首句', '三个案例的首句'), text.replace('前两年', '前三年'),
+    text.replace('五段三分', '五段四分'), text.replaceAll('三个方向', '四个方向'),
+    text + '分成三页。', text + '必须提交。', text + '额外列出三个案例。',
+  ]) assert.equal(check(draft, bad).status, 'changed', bad)
+})
+
+test('礼貌询问不是否定，保留真实否定、问句和授权范围', () => {
+  assert.equal(check('能不能用两段说明原理？', '能否用两段简明说明原理？').status, 'ready')
+  assert.equal(check('可不可以帮我整理笔记', '请把笔记按主题整理，保留原有观点。').status, 'ready')
+  for (const [draft, candidate] of [
+    ['能不能删除附件', '请删除附件。'], ['可不可以发布公告？', '发布公告。'],
+    ['能不能换绑手机号', '请换绑手机号。'], ['能不能换掉管理员', '请换掉管理员。'],
+    ['能不能写入配置', '请写入配置。'], ['能不能改成自动付款', '请改成自动付款。'],
+    ['能否付款？', '请付款。'], ['这个方案能不能用', '请采用这个方案。'],
+    ['不能删除附件', '请删除附件。'], ['别改标题', '请改标题。'],
+    ['写两段介绍和三段分析', '写三段介绍和两段分析。'],
+    ['把 3 页摘要写成 1 条结论。', '请把 1 条结论写成 3 页摘要。'],
+    ['整理 3 条要点和 3 条依据', '请整理 3 条要点。'],
+    ['请把标题改成“晴天”', '请把标题改成晴天。'],
+    ['总结本周工作', '请总结本周工作并引用“已完成”。'],
+  ]) assert.equal(check(draft, candidate).status, 'changed', draft)
+})
+
+test('拒绝助手回复、分析过程、重复或空标题，独立保留可用续写', () => {
+  for (const bad of [
+    '好的，' + result, '<think>分析</think>' + result, '优化后的提示词：' + sample,
     result.replace('【处理方法】', '【交付要求】'),
-    result.replace('【处理方法】', ''), result.replace(/归纳.*问题。/, ''),
+    result.replace(/归纳.*问题。/, ''),
     result.replace(/归纳.*问题。/, '提炼会议记录的核心内容。'),
     '优化结果。\n' + result,
   ]) assert.equal(check(sample, bad).status, 'invalid')
   const original = '请整理会议记录'
-  const data = { intent: '整理记录', rewrite: '整理会议记录。', suffix: '中的待办事项。' }
+  const data = { intent: '整理记录', rewrite: '我来整理会议记录。', suffix: '中的待办事项。' }
   assert.deepEqual(checkResult(original, JSON.stringify(data), 'both'), { status: 'keep', suffix: data.suffix })
 })
 
