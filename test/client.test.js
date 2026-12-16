@@ -242,8 +242,8 @@ const user = text => ({ kind: 'user', messageId: text, source: { kind: 'user' },
 const assistant = text => ({ kind: 'assistant', messageId: text, blocks: [{ kind: 'text', text }] })
 const flush = () => new Promise(resolve => setImmediate(resolve))
 
-function composer(draft = '', nodes = [user('讨论会议'), assistant('请继续')]) {
-  const app = desktop()
+function composer(draft = '', nodes = [user('讨论会议'), assistant('请继续')], prefs = new Map()) {
+  const app = desktop(prefs)
   const session = app.mount('a', draft)
   const { ctrl, state } = session
   const handlers = new Map()
@@ -412,6 +412,181 @@ const frame = event => Buffer.from(JSON.stringify(event) + '\n', 'utf8')
 const delta = suffix => frame({ type: 'delta', suffix })
 const done = (suffix, extra = {}) => frame({ type: 'done', status: 'keep', suffix, ...extra })
 const ghostText = ui => JSON.parse(ui.attributes.get('--dpa-suffix') ?? 'null')
+
+const autoComposer = (nodes, draft = '') => composer(draft, nodes,
+  new Map([['dsh-prompt-optimizer.autoPreview.v1', 'true']]))
+
+test('回答结束后空框自动显示可采纳的灰字，第一次 Tab 直接写入，不发送', async () => {
+  const ui = autoComposer([])
+  const nodes = [user('整理会议'), assistant('会议纪要已整理好。')]
+  ui.ctrl.setNodes(nodes, true)
+  ui.app.tick(400)
+  assert.equal(ui.requests.length, 0)
+  ui.ctrl.setNodes(nodes, false)
+  ui.app.tick(400)
+  assert.equal(ui.requests.length, 1)
+  const { draft, mode, history, stream } = ui.requests[0].payload
+  assert.deepEqual({ draft, mode, stream }, { draft: '', mode: 'next', stream: false })
+  assert.deepEqual(history.map(h => h.text), ['整理会议', '会议纪要已整理好。'])
+  ui.ctrl.setNodes(structuredClone(nodes))
+  assert.equal(ui.requests[0].signal.aborted, false)
+  assert.equal(ghostText(ui), null)
+  ui.requests[0].reply({ status: 'keep', suffix: '请列出待办事项。' })
+  await flush()
+  assert.equal(ghostText(ui), '请列出待办事项。')
+  assert.equal(ui.state.getSnapshot().draft, '')
+  assert.deepEqual(ui.insertions, [])
+  assert.ok(ui.press())
+  assert.deepEqual(ui.insertions, [{ text: '请列出待办事项。', start: 0, end: 0, draftRev: 12 }])
+  assert.equal(ghostText(ui), null)
+  ui.app.tick(400)
+  assert.equal(ui.requests.length, 1)
+})
+
+test('已有回答的空框只在前台聚焦时请求，短暂失焦复用结果，Esc 后同轮不再打扰', async () => {
+  const ui = autoComposer()
+  ui.app.document.activeElement = null
+  ui.app.tick(400)
+  assert.equal(ui.requests.length, 0)
+  ui.app.document.activeElement = ui.editor
+  ui.handlers.get('focus')()
+  ui.handlers.get('focus')()
+  ui.app.tick(400)
+  assert.equal(ui.requests.length, 1)
+  ui.requests[0].reply({ status: 'keep', suffix: '请整理关键结论。' })
+  await flush()
+  ui.handlers.get('blur')()
+  assert.equal(ghostText(ui), null)
+  ui.handlers.get('focus')()
+  ui.app.tick(400)
+  assert.equal(ghostText(ui), '请整理关键结论。')
+  assert.ok(ui.press('Escape'))
+  ui.handlers.get('focus')()
+  ui.app.tick(400)
+  assert.equal(ghostText(ui), null)
+  assert.equal(ui.requests.length, 1)
+  ui.ctrl.setNodes([user('还有吗'), assistant('还有后续安排。')])
+  ui.app.tick(400)
+  assert.equal(ui.requests.length, 2)
+  ui.unbind()
+  assert.ok(ui.requests[1].signal.aborted)
+  assert.equal(ui.handlers.size, 0)
+})
+
+test('新会话、等待回答、工具调用、中断和被过滤的最后一条回答均不自动预测', () => {
+  const past = [user('会议'), assistant('记录')]
+  for (const nodes of [[], [...past, user('接着说')], [...past, { ...assistant('中断'), interrupted: true }],
+    [...past, { ...assistant('工具'), blocks: [{ kind: 'text', text: '说明' }, { kind: 'tool-call' }] }],
+    [...past, assistant('示例敏感标记')], [...past, assistant('')]]) {
+    const ui = autoComposer(nodes)
+    ui.app.tick(400)
+    assert.equal(ui.requests.length, 0)
+  }
+})
+
+test('预测中短暂失焦不重复请求，后台返回的灰字只在重新聚焦时展示和计数', async () => {
+  const ui = autoComposer()
+  ui.ctrl.toggleLearn()
+  ui.ctrl.close()
+  ui.handlers.get('focus')()
+  ui.app.tick(400)
+  ui.app.document.activeElement = null
+  ui.handlers.get('blur')()
+  assert.equal(ui.requests[0].signal.aborted, false)
+  ui.requests[0].reply({ status: 'keep', suffix: '请整理待办。' })
+  await flush()
+  assert.equal(ghostText(ui), null)
+  assert.equal(ui.ctrl.get().profile.shown, 0)
+  ui.app.document.activeElement = ui.editor
+  ui.handlers.get('focus')()
+  ui.app.tick(400)
+  assert.equal(ghostText(ui), '请整理待办。')
+  assert.equal(ui.ctrl.get().profile.shown, 1)
+  assert.equal(ui.requests.length, 1)
+  assert.ok(ui.press())
+  assert.equal(ui.insertions[0].text, '请整理待办。')
+})
+
+test('同一条回答被改为中断或工具调用时取消预测，丢弃失焦期间缓存的候选', async () => {
+  for (const patch of [{ interrupted: true }, { blocks: [{ kind: 'tool-call' }] }]) {
+    const ui = autoComposer()
+    ui.app.tick(400)
+    ui.ctrl.setNodes([user('讨论会议'), { ...assistant('请继续'), ...patch }])
+    assert.ok(ui.requests[0].signal.aborted)
+    ui.requests[0].reply({ status: 'keep', suffix: '旧建议' })
+    await flush()
+    assert.equal(ghostText(ui), null)
+    ui.ctrl.setNodes([user('话题'), assistant('新回答')])
+    ui.app.tick(400)
+    ui.requests[1].reply({ status: 'keep', suffix: '新建议' })
+    await flush()
+    ui.handlers.get('blur')()
+    ui.ctrl.setNodes([user('话题'), { ...assistant('新回答'), ...patch }])
+    ui.handlers.get('focus')()
+    ui.app.tick(400)
+    assert.equal(ghostText(ui), null)
+    assert.equal(ui.requests.length, 2)
+  }
+})
+
+test('自动空框预测发出前复核焦点、开关、编辑状态和模型，手动 Tab 保留优先权', () => {
+  for (const change of [
+    ui => { ui.app.document.hidden = true },
+    ui => { ui.app.document.hasFocus = () => false },
+    ui => { ui.shell.canInsertReferences = () => false },
+    ui => ui.attributes.set('data-composer-composing', ''),
+    ui => ui.attributes.set('aria-activedescendant', 'menu'),
+    ui => ui.attributes.set('--dsh-composer-hint', 'hint'),
+    ui => ui.state.update({ attachmentIds: ['one'] }),
+    ui => ui.state.update({ draft: '正在编辑', draftRev: 13 }),
+    ui => ui.directory.update({ routable: false }),
+    ui => ui.ctrl.settings(), ui => ui.ctrl.toggleAuto(), ui => ui.ctrl.toggleTab(),
+    ui => ui.ctrl.toggleContext(), ui => ui.leave(), ui => ui.unbind(),
+  ]) {
+    const ui = autoComposer()
+    change(ui)
+    ui.app.tick(400)
+    assert.equal(ui.requests.length, 0)
+  }
+  const manual = autoComposer()
+  assert.ok(manual.press())
+  manual.app.tick(400)
+  assert.equal(manual.requests.length, 1)
+  assert.ok(manual.requests[0].payload.stream)
+})
+
+test('自动预测没有合格候选时保持空白，同一条回答不会反复请求', async () => {
+  const ui = autoComposer()
+  ui.app.tick(400)
+  ui.requests[0].reply({ status: 'keep' })
+  await flush()
+  assert.equal(ui.ctrl.get().status, 'idle')
+  ui.ctrl.setNodes([user('讨论会议'), assistant('请继续')])
+  ui.handlers.get('focus')()
+  ui.app.tick(400)
+  assert.equal(ui.requests.length, 1)
+  assert.ok(ui.press())
+  assert.equal(ui.requests.length, 2)
+})
+
+test('输入文字或开始新一轮时撤回空框预测，不接受迟到的结果', async () => {
+  for (const change of [
+    ui => ui.state.update({ draft: '我', draftRev: 13 }),
+    ui => ui.ctrl.setNodes([user('讨论会议'), assistant('请继续')], true),
+    ui => ui.ctrl.setNodes([user('新问题')]),
+    ui => ui.handlers.get('compositionstart')(),
+    ui => ui.ctrl.toggleAuto(),
+  ]) {
+    const ui = autoComposer()
+    ui.app.tick(400)
+    change(ui)
+    assert.ok(ui.requests[0].signal.aborted)
+    ui.requests[0].reply({ status: 'keep', suffix: '迟到的结果' })
+    await flush()
+    assert.equal(ghostText(ui), null)
+    assert.equal(ui.insertions.length, 0)
+  }
+})
 
 test('跨 UTF-8 字节和多行分包只展示完整增量，提前 Tab 不采纳，done 后只插入终稿', async () => {
   const ui = composer()

@@ -1,7 +1,7 @@
 {
   "name": "dsh-prompt-assist",
-  "version": "0.4.0",
-  "description": "结合 DSH 当前会话预览提示词改写，按 Tab 预测下一句或采纳灰字续写。",
+  "version": "0.5.0",
+  "description": "结合 DSH 当前会话自动显示下一句或半句续写，按一次 Tab 采纳灰字，也可预览整段改写。",
   "type": "module",
   "main": "./index.js",
   "icon": "./icon.svg",

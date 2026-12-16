@@ -42,10 +42,13 @@ window.__ModuleLoader__.load({
 
     // Only project the active session's loaded chat when making a request.
     // No pending items, tool turns, reasoning, images, or session metadata.
-    function historyFor(nodes, registry, draft = '') {
+    function historyFor(nodes, registry, draft = '', requireLatest = false) {
       const rows = []
       const evaluate = registry?.createEvaluator()
       for (let i = nodes.length - 1; i >= 0 && rows.length < 20 && i >= nodes.length - 60; i--) {
+        // Don't start an automatic follow-up from older turns if the latest
+        // answer was interrupted, contained a tool call or failed screening.
+        if (requireLatest && i < nodes.length - 1 && !rows.length) return []
         const node = nodes[i]
         if (!node?.messageId || node.interrupted) continue
         let role, blocks
@@ -261,6 +264,14 @@ window.__ModuleLoader__.load({
       } finally { reader?.releaseLock() }
     }
 
+    function sameAnswer(a, b) {
+      if (a === b) return true
+      if (a?.kind !== b?.kind || a?.interrupted !== b?.interrupted) return false
+      if (a?.blocks === b?.blocks) return true
+      return Array.isArray(a?.blocks) && a.blocks.length === b?.blocks?.length && a.blocks.every((block, i) =>
+        block.kind === b.blocks[i].kind && (block.kind !== 'text' || block.text === b.blocks[i].text))
+    }
+
     function createController(shell, directory, preference, registry, sessionId) {
       const scope = globalThis.crypto?.randomUUID?.().replaceAll('-', '') ??
         Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('')
@@ -269,6 +280,7 @@ window.__ModuleLoader__.load({
       let detach, timer, active, lastInput, lastRoute, editor, actions
       let nodes = []
       let editing = false
+      let busy = false, nextTimer, predictedFor, paused
       const get = () => snapshot
       function publish() { for (const notify of listeners) notify() }
       function show(status, extra = {}) {
@@ -287,7 +299,12 @@ window.__ModuleLoader__.load({
         }
         publish()
       }
+      function stopNext() {
+        clearTimeout(nextTimer)
+        nextTimer = paused = undefined
+      }
       function cancel() {
+        stopNext()
         clearTimeout(timer)
         active?.abort()
         active = undefined
@@ -295,6 +312,7 @@ window.__ModuleLoader__.load({
       function close() { cancel(); show('idle') }
       function refreshPreference() {
         const pref = preference.get()
+        if (!pref.auto || !pref.tab || !pref.context) stopNext()
         if (!pref.auto || pref.options !== snapshot.options) clearTimeout(timer)
         if (snapshot.status !== 'setup' && (
             pref.options !== snapshot.options || pref.memory !== snapshot.memory || pref.learn !== snapshot.learn || (!pref.auto && snapshot.automatic) || pref.context !== snapshot.context ||
@@ -309,6 +327,49 @@ window.__ModuleLoader__.load({
             (shell.editor && shell.editor.getRootElement() !== editor)) return false
         const span = actions.captureInsertion()
         return span.draftRev === input.draftRev && span.start === span.end && span.end === input.draft.length
+      }
+      function canPredict() {
+        const answer = nodes.at(-1)
+        return !busy && !editing && snapshot.status === 'idle' && snapshot.auto && snapshot.tab &&
+          snapshot.context && editor && answer?.kind === 'assistant' && answer.messageId &&
+          !answer.interrupted && (predictedFor !== answer.messageId || !!paused)
+      }
+      function scheduleNext() {
+        if (nextTimer !== undefined || !canPredict()) return
+        // Allow the host to settle the editor, session and chat projections.
+        // Recheck everything before passing even a single excerpt to the model.
+        nextTimer = setTimeout(() => {
+          nextTimer = undefined
+          if (!canPredict() || !lastRoute || document.hidden || !document.hasFocus()) return
+          const input = shell.state.getSnapshot()
+          if (input.draft || blocked(shell, input, true) || !atEnd(input)) return
+          if (paused) {
+            const { preview, expires, shown } = paused
+            paused = undefined
+            if (preview.rev === input.draftRev && Date.now() < expires) {
+              show('ghost', preview)
+              if (!shown) preference.record('shown')
+            }
+            return
+          }
+          const history = historyFor(nodes, registry, '', true)
+          if (history.length) void run(true, history)
+        }, 400)
+      }
+      function blur() {
+        clearTimeout(nextTimer)
+        nextTimer = undefined
+        // Keep a request already in flight on a brief trip to another control.
+        // Hiding the document or changing the draft still cancels it.
+        if (snapshot.automatic && snapshot.next) {
+          if (snapshot.status === 'loading') return
+          if (snapshot.suffix) {
+            paused = { preview: snapshot, expires: Date.now() + 60000, shown: true }
+            show('idle')
+            return
+          }
+        }
+        dismissInline()
       }
       function schedule() {
         if (!snapshot.auto || editing || document.hidden || !lastRoute ||
@@ -330,10 +391,12 @@ window.__ModuleLoader__.load({
         lastRoute = route
         if (!reset) return
         close()
-        if (changed && sameRoute) schedule()
+        if (!input.draft) scheduleNext()
+        else if (changed && sameRoute) schedule()
       }
-      function hide() {
+      function visibility() {
         if (document.hidden) close()
+        else scheduleNext()
       }
       function subscribe(notify) {
         if (!listeners.size) {
@@ -343,12 +406,15 @@ window.__ModuleLoader__.load({
           const stopModel = directory.subscribe(sync)
           const stopPreference = preference.subscribe(refreshPreference)
           refreshPreference()
-          document.addEventListener('visibilitychange', hide)
+          document.addEventListener('visibilitychange', visibility)
+          window.addEventListener('focus', scheduleNext)
+          scheduleNext()
           detach = () => {
             stopDraft()
             stopModel()
             stopPreference()
-            document.removeEventListener('visibilitychange', hide)
+            document.removeEventListener('visibilitychange', visibility)
+            window.removeEventListener('focus', scheduleNext)
           }
         }
         listeners.add(notify)
@@ -360,11 +426,17 @@ window.__ModuleLoader__.load({
           lastInput = lastRoute = undefined
         }
       }
-      function setNodes(current) {
+      function setNodes(current, responding = false) {
         const next = current ?? []
-        if (snapshot.context && (snapshot.inline || snapshot.status === 'ready' || active)
-            && (nodes.length !== next.length || nodes.at(-1)?.messageId !== next.at(-1)?.messageId)) close()
+        const previous = nodes.at(-1), latest = next.at(-1)
+        const changed = nodes.length !== next.length || previous?.messageId !== latest?.messageId ||
+          ((snapshot.next || paused) && !sameAnswer(previous, latest))
+        busy = responding
+        if (changed || busy) stopNext()
+        if ((snapshot.context && changed && (snapshot.inline || snapshot.status === 'ready' || active)) ||
+            (busy && snapshot.next && snapshot.automatic)) close()
         nodes = next
+        scheduleNext()
       }
       async function run(automatic = false, nextHistory) {
         const input = shell.state.getSnapshot()
@@ -383,7 +455,9 @@ window.__ModuleLoader__.load({
         const mode = next ? 'next' : inline ? (short ? 'complete' : 'both') : 'rewrite'
         const history = nextHistory ?? (snapshot.context ? historyFor(nodes, registry, input.draft) : [])
         const body = { provider: route.provider, model: route.model, draft: input.draft, scope }
-        if (inline) Object.assign(body, { mode, count: options.count, stream: true })
+        // Every automatic empty-box suggestion must be adoptable as soon as
+        // it becomes visible. Only display the validated, complete response.
+        if (inline) Object.assign(body, { mode, count: options.count, stream: !(automatic && next) })
         if (history.length) body.history = history
         const { source, user, project } = snapshot.memory
         if (snapshot.context && source && (user || project)) body.memory = { sessionId, source, user, project }
@@ -392,6 +466,7 @@ window.__ModuleLoader__.load({
         const style = learn && learned(profile)
         if (style && Object.keys(style).length) body.style = style
         cancel()
+        if (next) predictedFor = nodes.at(-1)?.messageId
         const task = new AbortController()
         active = task
         show('loading', { automatic, inline, next })
@@ -404,30 +479,34 @@ window.__ModuleLoader__.load({
             signal: task.signal, body: JSON.stringify(body),
           })
           const data = await consume(response, partial => {
-            if (active !== task || !inline || !response.ok || !atEnd(input)) return
+            if (active !== task || !body.stream || !response.ok || !atEnd(input)) return
             show('loading', { automatic, inline, next, partial })
           })
           if (active !== task || task.signal.aborted) return
           sync()
           if (active !== task) return
           const valid = response.ok && (data?.status === 'ready' || data?.status === 'keep')
-          const suggestions = valid && inline && atEnd(input) ?
+          const away = automatic && next && (document.activeElement !== editor || !document.hasFocus())
+          const suggestions = valid && inline && (away || atEnd(input)) ?
             [data.suffix, ...(Array.isArray(data.candidates) ? data.candidates : [])].filter(validSuffix) : []
           const candidates = rankCandidates([...new Set(suggestions)].slice(0, options.count), input.draft, style)
           const suffix = candidates[0]
           const used = data?.memoryUsed
           const reference = used && used.user + used.project > 0
             ? '参考记忆 · 用户 ' + used.user + ' / 项目 ' + used.project : ''
-          const extra = { automatic, inline: !!suffix, suffix, candidates, index: 0, rev: input.draftRev,
+          const extra = { automatic, next, inline: !!suffix, suffix, candidates, index: 0, rev: input.draftRev,
             cached: !!data?.cached, reference }
           if (valid && data.status === 'ready' && mode !== 'next' && mode !== 'complete' &&
               typeof data.rewrite === 'string' && data.rewrite.trim() && typeof data.intent === 'string') {
             show('ready', { ...extra, original: input.draft, intent: data.intent, text: data.rewrite })
             preference.record('shown')
+          } else if (suffix && away) {
+            paused = { preview: extra, expires: Date.now() + 60000, shown: false }
+            show('idle')
           } else if (suffix) {
             show('ghost', extra)
             preference.record('shown')
-          } else if (valid && next) {
+          } else if (valid && next && !automatic) {
             show('uncertain')
           } else if (valid && automatic && inline) {
             show('idle')
@@ -511,6 +590,7 @@ window.__ModuleLoader__.load({
         if (!editor) return
         actions = inputActions
         function selection() {
+          if (document.activeElement !== editor) return blur()
           if (snapshot.inline && !atEnd(shell.state.getSnapshot())) dismissInline()
         }
         // Lexical can publish its caret after the browser's selectionchange.
@@ -523,14 +603,16 @@ window.__ModuleLoader__.load({
         editor.addEventListener('keyup', onNavigation)
         editor.addEventListener('pointerup', selection)
         seat.addEventListener('keydown', keydown)
-        editor.addEventListener('blur', dismissInline)
+        editor.addEventListener('focus', scheduleNext)
+        editor.addEventListener('blur', blur)
         editor.addEventListener('compositionstart', dismissInline)
         document.addEventListener('selectionchange', selection)
         return () => {
           editor.removeEventListener('keyup', onNavigation)
           editor.removeEventListener('pointerup', selection)
           seat.removeEventListener('keydown', keydown)
-          editor.removeEventListener('blur', dismissInline)
+          editor.removeEventListener('focus', scheduleNext)
+          editor.removeEventListener('blur', blur)
           editor.removeEventListener('compositionstart', dismissInline)
           document.removeEventListener('selectionchange', selection)
           close()
@@ -578,14 +660,21 @@ window.__ModuleLoader__.load({
         h('span', { 'aria-live': 'polite' }, index + 1, '/', total),
         arrow(1, '下一个候选', 'm9 6 6 6-6 6'))
     }
-    function Toolbar({ optimizer: ctrl, inputActions, useConversation }) {
+    function Toolbar({ optimizer: ctrl, inputActions, useConversation, useSession }) {
       const { status, auto, context, suffix, next, inline, index, candidates, partial, cached, reference } =
         React.useSyncExternalStore(ctrl.subscribe, ctrl.get)
       const mount = React.useRef(null)
       const nodes = useConversation(s => context ? s.views.get('chat')?.legacy?.nodes : undefined)
+      const running = useSession(s => !!(s.running || s.pendingSubmissions?.length || s.removed ||
+        s.promptError || (s.openState && s.openState !== 'open')))
+      const streaming = useConversation(s => {
+        const chat = s.views.get('chat')?.legacy
+        return !!(chat?.partial || chat?.runningCalls?.length)
+      })
       React.useLayoutEffect(() => ctrl.bind(mount.current?.closest('[data-composer-seat]'), inputActions),
         [ctrl, inputActions])
-      React.useLayoutEffect(() => ctrl.setNodes(nodes), [ctrl, nodes, inputActions])
+      React.useLayoutEffect(() => ctrl.setNodes(nodes, running || streaming),
+        [ctrl, nodes, running, streaming, inputActions])
       const busy = status === 'loading'
       const label = busy ? partial ? '生成中' : next ? '预测中' : inline ? '思考中' : '取消' : auto ? '自动' : '优化'
       return h('span', { className: 'dpa-tools', ref: mount, 'data-on': auto || busy || !!suffix || status === 'ready' },
@@ -808,8 +897,8 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', key: i, 'aria-pressed': page === i, onClick: () => select(i) }, label))),
         h('div', { className: 'dpa-scroll' }, h('fieldset', { disabled: busy },
           page === 0 && h(React.Fragment, null,
-            option('全局自动预览', auto, ctrl.toggleAuto, '停笔后自动请求。满 6 字可预览整段改写。'),
-            option('Tab 智能补全', tab, ctrl.toggleTab, '空框按 Tab 预测下一句。开启自动预览后，输入满 2 字可续写。'),
+            option('全局自动预览', auto, ctrl.toggleAuto, '空框聚焦后自动预测下一句。输入满 2 字可续写，满 6 字可预览改写。'),
+            option('Tab 智能补全', tab, ctrl.toggleTab, '按一次 Tab 采纳灰字。没有灰字时，空框按 Tab 可手动预测。'),
             option('结合当前会话', context, ctrl.toggleContext, '优先参考最近的用户要求，最多 6 条正文。关闭后暂停引用记忆和空框预测。'),
             option('学习输入偏好', learn, ctrl.toggleLearn, '只记录采纳统计。可在「规则与偏好」中查看或清空。'),
             h('div', { className: 'dpa-fields' },
@@ -820,7 +909,7 @@ window.__ModuleLoader__.load({
               ]),
               field('候选数量', 'select', input('count', Number), [1, 2, 3].map(n => choice(n, '最多 ' + n + ' 条'))),
               field('停笔延迟', 'select', input('delay', Number), [800, 1200, 1800, 2500, 4000].map(n => choice(n, n / 1000 + ' 秒')))),
-            h('div', { className: 'dpa-note' }, '续写及随附改写使用预测模型，单独改写使用会话模型。草稿和启用的上下文将发给对应模型，可能计费。')),
+            h('div', { className: 'dpa-note' }, '预测、续写及随附改写使用预测模型，单独改写使用会话模型。草稿和启用的上下文将发给对应模型，空框预测也可能计费。')),
           page === 1 && h(React.Fragment, null,
             field('自定义改写规则', 'textarea', { ...input('rules'), rows: 2, maxLength: 600,
               placeholder: '例如，保留我的口吻，先写目标再写限制。最多 600 字。' }),
