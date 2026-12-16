@@ -441,6 +441,53 @@ function firstTurn(running = true) {
   return { ...ui, document, main, finish, focused: () => focused }
 }
 
+function focusTranscript(ui) {
+  // The DSH chat list is a focusable scroll container with a direct flow column.
+  const list = {
+    tabIndex: -1, tagName: 'DIV',
+    closest: selector => ui.editor.closest(selector),
+    querySelector: selector => selector === ':scope > [data-chat-flow]' ? {} : null,
+    scrollHeight: 300, clientHeight: 200, scrollTop: 100,
+  }
+  ui.document.activeElement = list
+  return list
+}
+
+test('生成时点击当前主会话正文，首轮完成后无需再点输入框即可采纳', async () => {
+  const ui = firstTurn()
+  const list = focusTranscript(ui)
+  ui.finish()
+  ui.app.tick(400)
+  assert.equal(ui.requests.length, 1)
+  assert.equal(ui.document.activeElement, list)
+  ui.requests[0].reply({ status: 'keep', suffix: '请逐词解释。' })
+  await flush()
+  assert.equal(ui.document.activeElement, ui.editor)
+  assert.equal(ghostText(ui), '请逐词解释。')
+  assert.ok(ui.press())
+  assert.equal(ui.insertions[0].text, '请逐词解释。')
+})
+
+test('浏览旧消息、选择文字、聚焦其他会话或消息内的交互控件时不回焦', () => {
+  for (const change of [
+    list => { list.scrollTop = 0 },
+    list => { list.closest = () => ({}) },
+    list => { list.querySelector = () => null },
+    list => { list.tagName = 'BUTTON' },
+    list => { list.isContentEditable = true },
+    list => { list.tabIndex = 0 },
+    (_, ui) => { ui.document.getSelection = () => ({ isCollapsed: false }) },
+  ]) {
+    const ui = firstTurn()
+    const list = focusTranscript(ui)
+    change(list, ui)
+    ui.finish()
+    ui.app.tick(400)
+    assert.equal(ui.requests.length, 0)
+    assert.equal(ui.focused(), 0)
+  }
+})
+
 test('首轮结束时焦点落在页面，自动恢复主输入框，直接按一次 Tab 采纳', async () => {
   for (const root of ['body', 'documentElement']) {
     const ui = firstTurn()

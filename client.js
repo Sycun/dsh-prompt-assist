@@ -334,16 +334,23 @@ window.__ModuleLoader__.load({
       function justAnswered() {
         return completedId && completedId === nodes.at(-1)?.messageId
       }
+      // A click on plain message text focuses the transcript scroll container.
+      // Leave focus alone when the user has scrolled up to read an older turn.
+      function onTranscript(target, view) {
+        return target.tagName === 'DIV' && target.tabIndex === -1 && !target.isContentEditable &&
+          target.closest('[data-conversation-content]') === view && target.querySelector(':scope > [data-chat-flow]') &&
+          target.scrollHeight - target.clientHeight - target.scrollTop <= 2
+      }
       // DSH may replace the first-turn composer, leaving focus on the page.
-      // Restore only a unique, visible main composer, never a different control.
       function canRestoreFocus(input) {
         const target = document.activeElement
-        if (!justAnswered() || busy || !target || (target !== document.body && target !== document.documentElement) ||
+        if (!justAnswered() || busy || !target ||
             document.hidden || !document.hasFocus() || input.draft || blocked(shell, input, true) || !editorReady() ||
             document.getSelection()?.isCollapsed === false || window.matchMedia?.('(pointer: coarse)').matches ||
             document.querySelector('[data-global-panel], [role="dialog"][aria-modal="true"], [data-menu-popup], [role="menu"]')) return false
-        const main = editor.closest('[data-conversation-content]')?.dataset
-        if (main?.conversationVariant !== 'main' || main.conversationSession !== sessionId) return false
+        const view = editor.closest('[data-conversation-content]')
+        if (view?.dataset.conversationVariant !== 'main' || view.dataset.conversationSession !== sessionId) return false
+        if (target !== document.body && target !== document.documentElement && !onTranscript(target, view)) return false
         const visible = [...document.querySelectorAll('[data-conversation-variant="main"] [data-composer-input]')]
           .filter(el => !el.closest('[inert], [aria-hidden="true"]') && el.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }))
         return visible.length === 1 && visible[0] === editor
