@@ -1,6 +1,6 @@
 {
   "name": "dsh-prompt-assist",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "结合 DSH 当前会话自动显示下一句或半句续写，按一次 Tab 采纳灰字，也可预览整段改写。",
   "type": "module",
   "main": "./index.js",

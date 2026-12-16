@@ -416,6 +416,127 @@ const ghostText = ui => JSON.parse(ui.attributes.get('--dpa-suffix') ?? 'null')
 const autoComposer = (nodes, draft = '') => composer(draft, nodes,
   new Map([['dsh-prompt-optimizer.autoPreview.v1', 'true']]))
 
+// DSH can leave focus on the page when it replaces the new-session composer.
+function firstTurn(running = true) {
+  const ui = autoComposer([])
+  const { document } = ui.app
+  const main = { dataset: { conversationVariant: 'main', conversationSession: 'a' } }
+  document.body = {}
+  document.documentElement = {}
+  document.activeElement = document.body
+  document.querySelector = () => null
+  document.getSelection = () => ({ isCollapsed: true })
+  document.querySelectorAll = () => [ui.editor]
+  ui.editor.closest = selector => selector === '[data-conversation-content]' ? main : null
+  ui.editor.checkVisibility = () => true
+  let focused = 0
+  ui.shell.focus = () => {
+    focused++
+    document.activeElement = ui.editor
+    ui.handlers.get('focus')()
+  }
+  const question = user('请翻译这句话')
+  ui.ctrl.setNodes([question], true, running)
+  const finish = () => ui.ctrl.setNodes([question, assistant('译文')], false)
+  return { ...ui, document, main, finish, focused: () => focused }
+}
+
+test('首轮结束时焦点落在页面，自动恢复主输入框，直接按一次 Tab 采纳', async () => {
+  for (const root of ['body', 'documentElement']) {
+    const ui = firstTurn()
+    ui.document.activeElement = ui.document[root]
+    ui.finish()
+    ui.handlers.get('blur')()
+    ui.app.tick(400)
+    assert.equal(ui.requests.length, 1)
+    ui.requests[0].reply({ status: 'keep', suffix: '请逐词解释。' })
+    await flush()
+    assert.equal(ui.document.activeElement, ui.editor)
+    assert.equal(ghostText(ui), '请逐词解释。')
+    assert.deepEqual(ui.insertions, [])
+    assert.ok(ui.press())
+    assert.deepEqual(ui.insertions, [{ text: '请逐词解释。', start: 0, end: 0, draftRev: 12 }])
+    ui.app.tick(400)
+    assert.equal(ui.requests.length, 1)
+  }
+})
+
+test('首轮回答已完成但会话状态稍后才空闲，预测返回前失焦也能显示', async () => {
+  const ui = firstTurn()
+  ui.document.activeElement = ui.editor
+  ui.ctrl.setNodes([user('请翻译这句话'), assistant('译文')], true)
+  ui.app.tick(400)
+  assert.equal(ui.requests.length, 0)
+  ui.finish()
+  ui.app.tick(400)
+  ui.document.activeElement = ui.document.body
+  ui.handlers.get('blur')()
+  ui.requests[0].reply({ status: 'keep', suffix: '请逐词解释。' })
+  await flush()
+  assert.equal(ghostText(ui), '请逐词解释。')
+  assert.equal(ui.document.activeElement, ui.editor)
+  assert.ok(ui.press())
+  assert.equal(ui.insertions.length, 1)
+})
+
+test('首轮自动回焦不打断其他控件、选区、弹窗、后台窗口或多会话编辑', () => {
+  for (const change of [
+    ui => { ui.document.activeElement = { tagName: 'INPUT' } },
+    ui => { ui.document.getSelection = () => ({ isCollapsed: false }) },
+    ui => { ui.document.querySelector = () => ({ role: 'dialog' }) },
+    ui => { ui.document.hidden = true },
+    ui => { ui.document.hasFocus = () => false },
+    ui => { ui.editor.checkVisibility = () => false },
+    ui => { ui.document.querySelectorAll = () => [ui.editor, ui.editor] },
+    ui => { ui.main.dataset.conversationVariant = 'embedded' },
+    ui => { ui.main.dataset.conversationSession = 'b' },
+    ui => ui.attributes.set('data-composer-composing', ''),
+    ui => ui.attributes.set('--dsh-composer-hint', 'hint'),
+    ui => ui.state.update({ draft: '自己的草稿', draftRev: 13 }),
+    ui => ui.ctrl.toggleAuto(),
+  ]) {
+    const ui = firstTurn()
+    ui.finish()
+    change(ui)
+    ui.app.tick(400)
+    assert.equal(ui.focused(), 0)
+    assert.equal(ui.requests.length, 0)
+  }
+})
+
+test('首轮预测中用户切去搜索框，结果不能抢焦点，回到空框后复用', async () => {
+  const ui = firstTurn()
+  ui.finish()
+  ui.app.tick(400)
+  const search = { tagName: 'INPUT' }
+  ui.document.activeElement = search
+  ui.handlers.get('blur')()
+  ui.requests[0].reply({ status: 'keep', suffix: '请逐词解释。' })
+  await flush()
+  assert.equal(ui.document.activeElement, search)
+  assert.equal(ghostText(ui), null)
+  ui.document.activeElement = ui.editor
+  ui.handlers.get('focus')()
+  ui.app.tick(400)
+  assert.equal(ghostText(ui), '请逐词解释。')
+  assert.equal(ui.requests.length, 1)
+})
+
+test('加载已有对话不会自行回焦，回答后没有候选也不改变焦点', async () => {
+  const old = firstTurn(false)
+  old.finish()
+  old.app.tick(400)
+  assert.equal(old.requests.length, 0)
+  assert.equal(old.focused(), 0)
+  const ui = firstTurn()
+  ui.finish()
+  ui.app.tick(400)
+  ui.requests[0].reply({ status: 'keep' })
+  await flush()
+  assert.equal(ui.focused(), 0)
+  assert.equal(ghostText(ui), null)
+})
+
 test('回答结束后空框自动显示可采纳的灰字，第一次 Tab 直接写入，不发送', async () => {
   const ui = autoComposer([])
   const nodes = [user('整理会议'), assistant('会议纪要已整理好。')]

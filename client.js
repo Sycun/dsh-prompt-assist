@@ -281,6 +281,7 @@ window.__ModuleLoader__.load({
       let nodes = []
       let editing = false
       let busy = false, nextTimer, predictedFor, paused
+      let replyPending = false, completedId
       const get = () => snapshot
       function publish() { for (const notify of listeners) notify() }
       function show(status, extra = {}) {
@@ -320,13 +321,32 @@ window.__ModuleLoader__.load({
         snapshot = { ...snapshot, ...pref }
         publish()
       }
+      function editorReady() {
+        return editor?.isContentEditable && !editor.hasAttribute('data-composer-composing') &&
+          !editor.hasAttribute('aria-activedescendant') && !editor.style.getPropertyValue('--dsh-composer-hint') &&
+          (!shell.editor || shell.editor.getRootElement() === editor)
+      }
       function atEnd(input) {
-        if (!editor || document.activeElement !== editor || !editor.isContentEditable ||
-            editor.hasAttribute('data-composer-composing') || editor.hasAttribute('aria-activedescendant') ||
-            editor.style.getPropertyValue('--dsh-composer-hint') ||
-            (shell.editor && shell.editor.getRootElement() !== editor)) return false
+        if (document.activeElement !== editor || !editorReady()) return false
         const span = actions.captureInsertion()
         return span.draftRev === input.draftRev && span.start === span.end && span.end === input.draft.length
+      }
+      function justAnswered() {
+        return completedId && completedId === nodes.at(-1)?.messageId
+      }
+      // DSH may replace the first-turn composer, leaving focus on the page.
+      // Restore only a unique, visible main composer, never a different control.
+      function canRestoreFocus(input) {
+        const target = document.activeElement
+        if (!justAnswered() || busy || !target || (target !== document.body && target !== document.documentElement) ||
+            document.hidden || !document.hasFocus() || input.draft || blocked(shell, input, true) || !editorReady() ||
+            document.getSelection()?.isCollapsed === false || window.matchMedia?.('(pointer: coarse)').matches ||
+            document.querySelector('[data-global-panel], [role="dialog"][aria-modal="true"], [data-menu-popup], [role="menu"]')) return false
+        const main = editor.closest('[data-conversation-content]')?.dataset
+        if (main?.conversationVariant !== 'main' || main.conversationSession !== sessionId) return false
+        const visible = [...document.querySelectorAll('[data-conversation-variant="main"] [data-composer-input]')]
+          .filter(el => !el.closest('[inert], [aria-hidden="true"]') && el.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }))
+        return visible.length === 1 && visible[0] === editor
       }
       function canPredict() {
         const answer = nodes.at(-1)
@@ -342,8 +362,9 @@ window.__ModuleLoader__.load({
           nextTimer = undefined
           if (!canPredict() || !lastRoute || document.hidden || !document.hasFocus()) return
           const input = shell.state.getSnapshot()
-          if (input.draft || blocked(shell, input, true) || !atEnd(input)) return
+          if (input.draft || blocked(shell, input, true)) return
           if (paused) {
+            if (!atEnd(input)) return
             const { preview, expires, shown } = paused
             paused = undefined
             if (preview.rev === input.draftRev && Date.now() < expires) {
@@ -352,13 +373,16 @@ window.__ModuleLoader__.load({
             }
             return
           }
+          if (!atEnd(input) && !canRestoreFocus(input)) return
           const history = historyFor(nodes, registry, '', true)
           if (history.length) void run(true, history)
         }, 400)
       }
       function blur() {
-        clearTimeout(nextTimer)
-        nextTimer = undefined
+        if (!justAnswered()) {
+          clearTimeout(nextTimer)
+          nextTimer = undefined
+        }
         // Keep a request already in flight on a brief trip to another control.
         // Hiding the document or changing the draft still cancels it.
         if (snapshot.automatic && snapshot.next) {
@@ -426,12 +450,19 @@ window.__ModuleLoader__.load({
           lastInput = lastRoute = undefined
         }
       }
-      function setNodes(current, responding = false) {
+      function setNodes(current, responding = false, running = responding) {
         const next = current ?? []
         const previous = nodes.at(-1), latest = next.at(-1)
         const changed = nodes.length !== next.length || previous?.messageId !== latest?.messageId ||
           ((snapshot.next || paused) && !sameAnswer(previous, latest))
         busy = responding
+        if (running) {
+          replyPending = true
+          completedId = undefined
+        } else if (!busy && replyPending && latest?.kind === 'assistant') {
+          completedId = latest.messageId
+          replyPending = false
+        }
         if (changed || busy) stopNext()
         if ((snapshot.context && changed && (snapshot.inline || snapshot.status === 'ready' || active)) ||
             (busy && snapshot.next && snapshot.automatic)) close()
@@ -486,11 +517,16 @@ window.__ModuleLoader__.load({
           sync()
           if (active !== task) return
           const valid = response.ok && (data?.status === 'ready' || data?.status === 'keep')
-          const away = automatic && next && (document.activeElement !== editor || !document.hasFocus())
+          let away = automatic && next && (document.activeElement !== editor || !document.hasFocus())
           const suggestions = valid && inline && (away || atEnd(input)) ?
             [data.suffix, ...(Array.isArray(data.candidates) ? data.candidates : [])].filter(validSuffix) : []
           const candidates = rankCandidates([...new Set(suggestions)].slice(0, options.count), input.draft, style)
           const suffix = candidates[0]
+          if (suffix && away && canRestoreFocus(input)) {
+            shell.focus()
+            if (active !== task) return
+            away = !atEnd(input)
+          }
           const used = data?.memoryUsed
           const reference = used && used.user + used.project > 0
             ? '参考记忆 · 用户 ' + used.user + ' / 项目 ' + used.project : ''
@@ -617,6 +653,8 @@ window.__ModuleLoader__.load({
           document.removeEventListener('selectionchange', selection)
           close()
           editor = actions = undefined
+          replyPending = false
+          completedId = undefined
           nodes = []
         }
       }
@@ -665,7 +703,8 @@ window.__ModuleLoader__.load({
         React.useSyncExternalStore(ctrl.subscribe, ctrl.get)
       const mount = React.useRef(null)
       const nodes = useConversation(s => context ? s.views.get('chat')?.legacy?.nodes : undefined)
-      const running = useSession(s => !!(s.running || s.pendingSubmissions?.length || s.removed ||
+      const running = useSession(s => !!s.running)
+      const unavailable = useSession(s => !!(s.pendingSubmissions?.length || s.removed ||
         s.promptError || (s.openState && s.openState !== 'open')))
       const streaming = useConversation(s => {
         const chat = s.views.get('chat')?.legacy
@@ -673,8 +712,8 @@ window.__ModuleLoader__.load({
       })
       React.useLayoutEffect(() => ctrl.bind(mount.current?.closest('[data-composer-seat]'), inputActions),
         [ctrl, inputActions])
-      React.useLayoutEffect(() => ctrl.setNodes(nodes, running || streaming),
-        [ctrl, nodes, running, streaming, inputActions])
+      React.useLayoutEffect(() => ctrl.setNodes(nodes, running || streaming || unavailable, running || streaming),
+        [ctrl, nodes, running, streaming, unavailable, inputActions])
       const busy = status === 'loading'
       const label = busy ? partial ? '生成中' : next ? '预测中' : inline ? '思考中' : '取消' : auto ? '自动' : '优化'
       return h('span', { className: 'dpa-tools', ref: mount, 'data-on': auto || busy || !!suffix || status === 'ready' },
@@ -897,7 +936,7 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', key: i, 'aria-pressed': page === i, onClick: () => select(i) }, label))),
         h('div', { className: 'dpa-scroll' }, h('fieldset', { disabled: busy },
           page === 0 && h(React.Fragment, null,
-            option('全局自动预览', auto, ctrl.toggleAuto, '空框聚焦后自动预测下一句。输入满 2 字可续写，满 6 字可预览改写。'),
+            option('全局自动预览', auto, ctrl.toggleAuto, '回答结束后自动预测下一句。输入满 2 字可续写，满 6 字可预览改写。'),
             option('Tab 智能补全', tab, ctrl.toggleTab, '按一次 Tab 采纳灰字。没有灰字时，空框按 Tab 可手动预测。'),
             option('结合当前会话', context, ctrl.toggleContext, '优先参考最近的用户要求，最多 6 条正文。关闭后暂停引用记忆和空框预测。'),
             option('学习输入偏好', learn, ctrl.toggleLearn, '只记录采纳统计。可在「规则与偏好」中查看或清空。'),
