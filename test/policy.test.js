@@ -345,9 +345,9 @@ test('记忆不能代替对话为数量、额外受保护术语或授权提供�
 test('优化示例与手动、自动两条入口采用同一份三段成稿，纯预测不携带优化规则', () => {
   for (const mode of ['rewrite', 'both']) {
     const example = JSON.parse(instructions[mode].match(/^示例改写 (.+)$/m)[1])
-    assert.equal(example.rewrite, result)
+    const expected = structured(example.rewrite, example.methods[0], example.deliverables[0])
     const data = mode === 'both' ? { suffix: null, ...example } : example
-    assert.deepEqual(checkResult(sample, JSON.stringify(data), mode), { status: 'ready', ...example })
+    assert.deepEqual(checkResult(sample, JSON.stringify(data), mode), { status: 'ready', intent: example.intent, rewrite: expected })
   }
   for (const mode of ['next', 'complete']) assert.doesNotMatch(instructions[mode], /【处理方法】|【交付要求】/)
 })
@@ -385,5 +385,33 @@ test('在英文提示词中保留原文的代码、术语、单位、格式和�
   for (const bad of [text.replace('5 ms', '5 min'), text.replace('cache.js', 'view.js'),
     text.replace('modify the code', 'modify the tests'), text + ' Push to production.']) {
     assert.equal(check(draft, bad).status, 'changed')
+  }
+})
+
+test('模型漏掉数字或否定时沿用完整原稿，独立筛掉新增操作、条件与事实', () => {
+  const draft = '帮我排查报表打开超过 5 秒的原因，先不要改代码。'
+  const methods = ['修改代码后提交。', '对照数据查询、网络传输和页面渲染的耗时。']
+  const deliverables = ['列出 8 条结论。', '按证据强弱列出可能原因与验证方法。']
+  const model = { intent: '排查报表耗时', rewrite: '排查报表打开超过 10 秒的原因。', methods, deliverables }
+  for (const mode of ['rewrite', 'both']) {
+    const output = checkResult(draft, JSON.stringify(model), mode)
+    assert.deepEqual(output, { status: 'ready', intent: model.intent, rewrite: structured(draft, methods[1], deliverables[1]) })
+  }
+  for (const bad of ['帮我删除数据。', '汇总 10 条信息。', '提交并发布。', '参考 https://example.org', '使用 React。']) {
+    assert.deepEqual(checkResult(draft, JSON.stringify({ ...model, methods: [bad] }), 'rewrite', [], {terms:['React']}), {status:'changed'})
+  }
+})
+
+test('添加的候选仅用于整段优化，不影响单行灰字，拒绝空组、夹带字段、超长或重复候选', () => {
+  const draft = '帮忙介绍杭州的景点'
+  const line = '按区域和游览主题分类。'
+  const model = { intent: '景点介绍', rewrite: draft, methods: [line], deliverables: ['简述特色与适合人群。'] }
+  const withSuffix = checkResult(draft, JSON.stringify({ ...model, suffix: '和美食。' }), 'both')
+  assert.equal(withSuffix.rewrite, structured(draft, line, model.deliverables[0]))
+  assert.equal(withSuffix.suffix, '和美食。')
+  assert.equal(checkResult(draft, JSON.stringify({ suffix: '和美食。', methods: [line] }), 'complete').status, 'invalid')
+  for (const override of [{methods:[]}, {deliverables:null}, {methods:[{}]}, {methods:[line,line,line,line]},
+    {methods:['甲'.repeat(240)]}, {tools:[]}, {deliverables:[line]}, {deliverables:['请发送邮件。']}]) {
+    assert.notEqual(checkResult(draft, JSON.stringify({ ...model, ...override })).status, 'ready')
   }
 })

@@ -673,3 +673,16 @@ test('记忆摘要和附加系统约束纳入预算，预算耗尽后仍允许�
   assert.equal(f.calls.length, 2)
   await f.dispose()
 })
+
+test('真实协议形状下手动与自动都在一次调用内选出安全的补充句，返回相同的三段净稿', async () => {
+  const model = {intent:'整理记录', rewrite:draft, methods:['直接发给同事并发布。','归纳各议题的结论。'], deliverables:['逐条简述依据。']}
+  const expected = '【任务目标】\n' + draft + '\n\n【处理方法】\n归纳各议题的结论。\n\n【交付要求】\n逐条简述依据。'
+  for (const mode of ['rewrite','both']) {
+    const raw = JSON.stringify(mode === 'both' ? {suffix:null,...model} : model)
+    const { post, calls } = fixture([piece(0,'text',raw),stop])
+    assert.deepEqual(await (await post({ ...value, mode })).json(), {status:'ready',intent:model.intent,rewrite:expected})
+    assert.equal(calls.length, 1)
+    assert.match(calls[0].system, /methods/)
+    assert.match(calls[0].system, /deliverables/)
+  }
+})
