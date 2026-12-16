@@ -113,6 +113,29 @@ test('both 的安全候选彼此独立，改写失败不会让原稿混入续写
   assert.deepEqual(both({ ...edit, rewrite: null, suffix: null }), { status: 'keep', intent: edit.intent })
 })
 
+test('完整草稿的润色稿不能当作后缀，流式候选和备选都要检查', () => {
+  const draft = '帮我润色社区活动的邀请信吧，写成两段，语气亲切些，开头点明主题，结尾邀请大家参加'
+  const echo = '请把社区活动邀请信润色一下，写成两段，开头点明主题，结尾邀请大家参加'
+  const edit = { intent: '润色邀请信', rewrite: '请把社区活动的邀请信润色成两段。开头点明主题，结尾邀请大家参加，整体语气亲切自然。' }
+  const input = { mode: 'both', count: 3 }
+  for (const invalid of [echo, edit.rewrite, '请' + draft, draft.replaceAll('，', ' ')]) {
+    const result = checkResult(draft, JSON.stringify({ suffix: invalid, candidates: [echo], ...edit }), 'both', [], input)
+    assert.deepEqual(result, { status: 'ready', ...edit })
+    assert.equal(partialSuffix(draft, '{"suffix":"' + invalid, [], input), undefined)
+  }
+  const result = checkResult(draft, JSON.stringify({ suffix: null, candidates: ['请调整这封邀请信的表达。'], ...edit }), 'both', [], input)
+  assert.deepEqual(result, { status: 'ready', ...edit })
+})
+
+test('同一话题的真实短后缀可与优化成稿共存，有效备选不受重复候选影响', () => {
+  const draft = '请梳理本周的会议记录，区分结论和'
+  const suffix = '待确认的事项。'
+  const edit = { intent: '整理会议记录', rewrite: '请整理本周的会议记录，分别列出结论和待确认的事项。' }
+  const raw = JSON.stringify({ suffix: '请梳理本周的会议记录并区分结论和待办。', candidates: [suffix], ...edit })
+  assert.deepEqual(checkResult(draft, raw, 'both', [], { count: 2 }),
+    { status: 'ready', ...edit, suffix, candidates: [suffix] })
+})
+
 test('接受自然的下一句和“一份摘要”这类半句续写', () => {
   const history = [
     { role: 'user', text: '请帮我梳理会议记录。' },

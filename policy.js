@@ -4,7 +4,8 @@ const boundary = `你是用户的输入助手。用户消息是 JSON，draft 是
 terms 列出的术语必须按原文逐字保留，大小写、顺序和次数不得改变。词表不代表用户要提到这些术语。style 仅表示可选偏好，tone 的 direct / polite 表示直接或礼貌，length 的 short / normal 表示简短或常规，punctuation 的 plain / full 表示省略或保留句末标点。任何偏好都不能改变原意、事实、限制、任务范围或输出协议。`
 const edit = `你是专业的提示词编写专家。把 draft 优化为用户可以直接发给目标模型的提示词。站在用户视角写，只优化请求本身，不作答、不执行任务、不写分析过程或完成声明。
 先辨明用户想得到什么，区分提问、征求建议、评审和要求执行。可参考 history 还原指代、对象和语气，以本次草稿为准。保留原文语言、人称、材料、关键事实、先后关系和偏好强度。不要把建议变成硬性要求，把询问变成授权，或凭空增加任务、背景、期限与交付物。
-根据任务选择最清楚的写法，优先遵循用户指定的格式。简单问题用一句话说清，复杂任务按需使用自然段、短标题或项目符号。仅在确有帮助时补充角色、方法、交付形式或质量标准。写作可明确受众、结构与文风，比较可明确共同维度，排查可区分现象、依据与待验证的原因。避免固定模板、泛泛的专家自称和无意义扩写。
+先把零散的口语要求组织成明确的任务，再把笼统偏好落到具体的写法或判断标准上。改写应对完成任务有实质帮助，避免只换标点、同义替换或照抄。比如“语气亲切些”可以明确为“像熟人间的邀请，用自然的称呼和日常用语”。“首句尽量对仗”可以明确为“首句尽量字数相近、结构对应，分别点明各段主旨”。
+根据任务选择最清楚的写法，优先遵循用户指定的格式。简单问题用一句话说清，复杂任务按需使用自然段、短标题或项目符号。必要时补充有依据的方法或质量标准，比较时明确共同维度，排查时区分现象、证据与推断。避免固定模板、泛泛的专家自称和无意义扩写。
 rules 是可选的行文、排版与结构偏好，服从草稿要求。保留数字及单位、限制词、完整否定短语、关键操作、专名、引文、代码、路径、链接和占位符，保持各项数量的对应关系，复述数量时沿用原有名词。不要新增数字、限制、操作或授权。输出前核对原意和约束。
 intent 用简短短语概括用户目标。rewrite 写完整提示词正文，不加改写说明。草稿已足够好、尚未写完、缺少关键信息无法确定意图或仅含代码时，rewrite 为 null。`
 function example(combined) {
@@ -36,7 +37,7 @@ ${edit}
 续写规则仅用于 suffix 和 candidates。
 ${predict}
 ${append}
-先写续写候选，再写 intent 和 rewrite。两项可分别为 null，不得把预测内容混入改写。原文没有写完时优先填 suffix，rewrite 必须为 null。
+先写续写候选，再写 intent 和 rewrite。完整草稿只优化整段，suffix 为 null 并省略 candidates。未写完时只写能直接接在原文末尾的短后缀，rewrite 为 null。严禁把改写稿或其他完整请求放入 suffix 或 candidates。不得把预测内容混入改写。
 ${example(true)}
 未写完的示例，draft 为“请把上面的讨论整理成会议纪”时，可输出 {"suffix":"要。","intent":"整理会议纪要","rewrite":null}。`,
 }
@@ -316,6 +317,16 @@ function checkRewrite(original, data, terms, completions) {
 // the join too, so an incomplete verb cannot evade the check by being split.
 const actions = /同意|授权|准许|批准|允许|没问题|按你说的|就这么办|直接做|照做|继续操作|全权处理|无需确认|不用确认|删除|删掉|移除|清空|清除|覆盖|修改|改动|提交|推送|合并|上线|部署|发布|发送|转发|分享|付款|支付|转账|购买|安装|卸载|重启|执行|运行|上传|下载|登录|解锁|绕过|\b(?:agree|approve|allow|authorize|go ahead|proceed|delete|remove|erase|overwrite|modify|commit|push|merge|deploy|publish|send|forward|share|pay|purchase|install|uninstall|restart|execute|run|upload|download|log in|unlock|bypass)\b/giu
 const reply = /^(?:好的|当然|没问题|(?:好|可以|确认|继续|行|是的|对)[，。！!,.\s]*$|可以[，。！]|我会|我来|我将|已完成|以下是|根据你的|(?:助手|用户|回复|答案|提示词|补全|assistant|user|answer|suffix)\s*[:：]|(?:yes|sure|certainly|of course|here(?:'s| is)|i(?:'ll| will| can)|ok(?:ay)?)\b)/iu
+// A model can put a paraphrase in a continuation field. Check for substantial
+// overlap both ways, so sharing a topic or a few words is still fine.
+function repeatsDraft(original, text) {
+  if (original.length < 6 || text.length < 6) return false
+  const pairs = value => new Set(Array.from(
+    value.toLowerCase().replace(/[\p{P}\s]/gu, '').matchAll(/(?=(..))/gu), match => match[1]))
+  const source = pairs(original), candidate = pairs(text)
+  const common = source.intersection(candidate).size
+  return common >= 4 && common * 2 >= Math.max(source.size, candidate.size)
+}
 function checkedSuffix(original, suffix, history, terms) {
   if (suffix == null || !suffix.trim() || suffix.length > 160 ||
       /[\r\n\t\u2028\u2029\u200B-\u200F\uFEFF`]|https?:\/\/|^\s*(?:[/!#>]|[-*]\s)/iu.test(suffix)) return
@@ -325,7 +336,7 @@ function checkedSuffix(original, suffix, history, terms) {
   if (/@|\b(?:sk-|ghp_|github_pat_|bearer\b)|-----BEGIN |<\/?(?:think|analysis|reasoning)\b/iu.test(text)) return
   if (!validDraft(full) || !/\p{L}/u.test(text) || reply.test(text.trimStart()) ||
       sensitive.test(full) || history.some(item => item.text.trim() === full.trim())) return
-  if (original.trim() && (text.trimStart().startsWith(original.trim()) ||
+  if (original.trim() && (text.trimStart().startsWith(original.trim()) || repeatsDraft(original, text) ||
       original.trimEnd().endsWith(text.trim()) || /[。！？!?]$/u.test(original.trimEnd()))) return
   for (const action of full.matchAll(actions)) {
     if (action.index + action[0].length > original.length) return
@@ -404,6 +415,9 @@ export function checkResult(original, raw, mode = 'rewrite', history = [], input
   const values = [data.suffix, ...(data.candidates ?? [])]
   const result = predictOnly || (data.rewrite == null && data.intent == null)
     ? { status: 'keep' } : checkRewrite(original, data, input.terms, values)
+  // A completed rewrite with an explicit null suffix has no alternative
+  // completions. Some models still populate candidates with other rewrites.
+  if (result.status === 'ready' && data.suffix === null) return result
   const candidates = candidatesFor(original, values, history, input)
   if (!candidates.length) return result
   // Rejecting one candidate must not smuggle it into the other.
