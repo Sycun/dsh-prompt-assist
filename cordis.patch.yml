@@ -1,0 +1,3 @@
+- insert:
+    - id: prompt-assist
+      name: dsh-prompt-assist
