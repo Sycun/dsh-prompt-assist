@@ -88,7 +88,7 @@
 适用于 DeepSeek Harness 0.3.0-rc.2 的桌面版和 Web 界面。插件使用宿主已配置的模型，无需单独配置 API Key。其他版本尚未验证。
 
 1. 下载 [dsh-prompt-assist-0.4.0.tgz](https://github.com/Sycun/dsh-prompt-assist/releases/download/v0.4.0/dsh-prompt-assist-0.4.0.tgz)，保存在固定位置，无需解压。可用 [SHA-256 校验文件](https://github.com/Sycun/dsh-prompt-assist/releases/download/v0.4.0/dsh-prompt-assist-0.4.0.tgz.sha256) 核对下载内容。
-2. 完全退出 DSH。在安装包所在目录运行以下命令。升级同名插件时可直接执行，原有开关保留。
+2. 首次使用 DSH 桌面版时，先打开一次应用，让它初始化桌面配置。安装或升级前请完全退出 DSH，再在安装包所在目录运行以下命令。升级同名插件会保留原有开关。
 
     ```sh
     dsh plugin --profile desktop add ./dsh-prompt-assist-0.4.0.tgz
