@@ -2,7 +2,7 @@
 
 在 DeepSeek Harness 输入框里，按 **Tab** 预测下一句或采纳续写，点 **优化** 预览整段改写。插件只编辑草稿，发送由你决定。
 
-本页介绍 **0.3.0**。可[从源码打包安装](#安装)。[GitHub 已发布的 0.2.2](https://github.com/Sycun/dsh-prompt-assist/releases/tag/v0.2.2) 使用旧版设置界面。
+[下载 v0.3.0 安装包](https://github.com/Sycun/dsh-prompt-assist/releases/download/v0.3.0/dsh-prompt-assist-0.3.0.tgz) · [安装说明](#安装) · [更新日志与校验文件](https://github.com/Sycun/dsh-prompt-assist/releases/tag/v0.3.0) · [数据与费用](#数据与费用)
 
 ![输入半句后，按 Tab 只追加灰字](assets/inline.png)
 
@@ -63,7 +63,7 @@
 
 适用于 DeepSeek Harness 0.3.0-rc.2 的桌面版和 Web 界面。插件使用宿主已配置的模型，无需单独配置 API Key。其他版本尚未验证。
 
-已有 0.3.0 安装包可直接执行第二步。旧本地试用包 dsh-prompt-optimizer 和本项目使用不同包名，升级前请确认旧包来源，避免同时启用两份插件。
+从 [GitHub Releases](https://github.com/Sycun/dsh-prompt-assist/releases/tag/v0.3.0) 下载安装包后，可直接执行第二步。旧本地试用包 dsh-prompt-optimizer 和本项目使用不同包名，升级前请确认旧包来源，避免同时启用两份插件。
 
 1. 使用 Node.js 24.9 或更高版本，在 0.3.0 源码目录运行以下命令生成安装包。
 
