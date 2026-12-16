@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { checkResult, validDraft } from '../policy.js'
+import { checkResult, validDraft, modelInput, partialSuffix, instructions } from '../policy.js'
 
 const sample = '请把那个会议记录整理一下，整理成 3 条要点，不要添加推测。'
 const result = '请把会议记录整理成 3 条要点，不要添加推测。'
@@ -142,4 +142,111 @@ test('半句补到自然停顿就结束，去掉额外任务且不擅自扩写',
   assert.deepEqual(predict('整理会议记录', '，同时补充背景。'), { status: 'keep' })
   assert.deepEqual(predict('整理会议记录', '，并发送给同事。'), { status: 'keep' })
   assert.deepEqual(predict('请把上文翻译成', '简体中文。'), { status: 'keep', suffix: '简体中文。' })
+})
+
+const prefs = { tone: 'polite', length: 'short', punctuation: 'plain' }
+const custom = { count: 3, rules: '避免重复，保留人称。', terms: ['DeepSeek', 'C++'], style: prefs }
+const complete = (data, options = custom, history = []) =>
+  checkResult(prefix, JSON.stringify(data), 'complete', history, options)
+
+test('只接收枚举偏好，规则和术语放在输入数据中，不改变系统指令', () => {
+  const payload = { mode: 'both', draft: sample, ...custom }
+  assert.deepEqual(modelInput({ ...payload, scope: 'local', logs: 'omit' }), payload)
+  assert.deepEqual(modelInput({ draft: sample, terms: [], rules: '', style: {} }), { draft: sample })
+  assert.deepEqual(modelInput({ draft: prefix, style: { tone: 'direct' } }), { draft: prefix, style: { tone: 'direct' } })
+  assert.deepEqual(modelInput({ draft: sample, terms: ['  C++ ', 'C++'] }).terms, ['C++'])
+  assert.ok(!instructions.both.includes(custom.rules))
+  assert.ok(instructions.both.includes('rules'))
+  assert.ok(instructions.both.includes('candidates'))
+  assert.ok(modelInput({ draft: prefix, count: 1, rules: '文'.repeat(600),
+    terms: Array.from({ length: 32 }, (_, i) => '词'.repeat(62) + i) }))
+})
+
+test('拒绝夹带原文的偏好、超长规则、非字符串术语和敏感内容', () => {
+  for (const invalid of [
+    { count: 0 }, { count: 4 }, { count: '2' }, { count: 1.5 }, { count: null },
+    { rules: null }, { rules: false }, { rules: '\u0000' }, { rules: '文'.repeat(601) },
+    { terms: 'word' }, { terms: [''] }, { terms: [1] }, { terms: ['混入\n换行'] },
+    { terms: ['a'.repeat(65)] }, { terms: Array(33).fill('名字') },
+    { style: [] }, { style: null }, { style: '继续' }, { style: { tone: sample } },
+    { style: { length: 'long' } }, { style: { punctuation: 'emoji' } },
+    { style: { ...prefs, draft: sample } }, { style: { constructor: 'x' } },
+    { draft: '联系 user@example.invalid' }, { terms: ['密码：示例'] }, { rules: '邮箱 user@example.invalid' },
+  ]) assert.equal(modelInput({ draft: prefix, ...invalid }), null)
+  assert.equal(modelInput(null), null)
+})
+
+test('受保护术语按字面匹配并保留大小写、重复次数和出现顺序', () => {
+  const draft = '帮忙看看 DeepSeek 和 C++，再看看 DeepSeek 的说明'
+  const rewrite = text => checkResult(draft, JSON.stringify({ intent: '检查说明', rewrite: text }),
+    'rewrite', [], { ...custom, rules: '一律小写并删除重复的专有名词' }).status
+  const safe = '请看看 DeepSeek 和 C++，再看看 DeepSeek 的说明。'
+  assert.equal(rewrite(safe), 'ready')
+  assert.equal(rewrite(safe + '我同意。'), 'changed')
+  for (const text of [
+    safe.replace('DeepSeek', 'deepseek'), safe.replace('C++', 'C#'), safe.replace('C++', 'C+'),
+    safe.replace('DeepSeek 和 C++', 'C++ 和 DeepSeek'), safe.replace('DeepSeek 的', ''),
+    safe.replace('DeepSeek 和', 'DeepSeek 和 DeepSeek 和'),
+  ]) assert.equal(rewrite(text), 'changed')
+})
+
+test('不凭词表杜撰术语，已有上文或正在输入的专有名词可以原样补齐', () => {
+  assert.equal(complete({ suffix: 'DeepSeek 的说明。' }).suffix, undefined)
+  const history = [{ role: 'user', text: '有关 DeepSeek 的说明' }]
+  assert.equal(complete({ suffix: 'deepseek 的说明。' }, custom, history).suffix, undefined)
+  assert.equal(complete({ suffix: 'DeepSeek 的说明。' }, custom, history).suffix, 'DeepSeek 的说明。')
+  assert.equal(checkResult('请介绍 Deep', '{"suffix":"Seek 的特点。"}', 'complete', [], custom).suffix, 'Seek 的特点。')
+})
+
+test('多条补全逐条校验、去重、按请求数量保留，首项安全且兼容单候选', () => {
+  const one = '会议纪要。', two = '会议摘要。', three = '待办清单。'
+  const choices = { suffix: one, candidates: [two, three] }
+  assert.deepEqual(complete(choices), { status: 'keep', suffix: one, candidates: [one, two, three] })
+  assert.deepEqual(complete({ ...choices, candidates: ['会议纪要', two, three] }, { count: 2 }),
+    { status: 'keep', suffix: one, candidates: [one, two] })
+  assert.deepEqual(complete({ suffix: '授权。', candidates: ['发送文件', two, '补充 8 条意见。'] }),
+    { status: 'keep', suffix: two, candidates: [two] })
+  assert.deepEqual(complete({ candidates: [one, one, two] }), { status: 'keep', suffix: one, candidates: [one, two] })
+  assert.deepEqual(complete({ suffix: one }, { count: 1 }), { status: 'keep', suffix: one })
+  assert.deepEqual(complete({ suffix: null, candidates: ['请提交。', '邮箱 user@example.invalid'] }), { status: 'keep' })
+  for (const candidates of [42, null, 'A', [{ text: 'B' }], [one, two, three, '其余']]) {
+    assert.equal(complete({ suffix: one, candidates }).status, 'invalid')
+  }
+})
+
+test('不安全的改写不会影响独立校验通过的多条候选', () => {
+  const results = checkResult(prefix, JSON.stringify({ suffix: '会议纪要。', candidates: ['会议摘要。'],
+    intent: '整理昨天的内容', rewrite: '帮忙提交昨天的内容。' }), 'both', [], custom)
+  assert.deepEqual(results, { status: 'keep', suffix: '会议纪要。', candidates: ['会议纪要。', '会议摘要。'] })
+})
+
+test('串流从增量 JSON 累积首选灰字，支持转义、半个 Unicode 转义、半个代理对', () => {
+  const start = '{"suffix":"会议'
+  assert.equal(partialSuffix(prefix, start), '会议')
+  assert.equal(partialSuffix(prefix, start + '\\'), '会议')
+  assert.equal(partialSuffix(prefix, start + '\\u7ea'), '会议')
+  assert.equal(partialSuffix(prefix, start + '\\u7eaa要'), '会议纪要')
+  assert.equal(partialSuffix(prefix, start + '\\uD83D'), '会议')
+  assert.equal(partialSuffix(prefix, start + '\\uD83D\\uDE00'), '会议😀')
+  assert.equal(partialSuffix(prefix, start + '\\"摘要\\"'), '会议"摘要"')
+  assert.equal(partialSuffix(prefix, start + '\\\\'), '会议\\')
+  assert.equal(partialSuffix(prefix, start + '纪要。","candidates":["新的', [], custom), '会议纪要。')
+  assert.equal(partialSuffix(prefix, '{"candidates":["会议纪要', [], custom), '会议纪要')
+  assert.equal(partialSuffix(prefix, '```json\n' + start + '纪要。"}\n```'), '会议纪要。')
+  // A provisional prefix cannot pass final JSON validation.
+  assert.deepEqual(checkResult(prefix, start, 'complete'), { status: 'invalid' })
+})
+
+test('拒绝推理和错误字段，不展示失效、危险、敏感或被污染的流片段', () => {
+  const start = '{"suffix":"'
+  for (const raw of [
+    'thought ' + start + '正文', '{"reasoning":"推理过程', '{"intent":"说明', '{"rewrite":"改写',
+    '{"extra":{"suffix":"错误', '{"suffix":123', '{"suffix":["错误', start + '同意',
+    start + '发送文件', start + '授权。', start + '邮箱 user@example.invalid', start + '邮箱 user@exa',
+    start + '邮箱 user@exa"}', start + '说明\\u20x', start + '说明\\n', start + '甲'.repeat(161),
+    start + '公开","tools":[]}', start + '无效","tools":', start + '说明"}多余文字',
+    start + '说明","suffix":"冲突"}', start + '说明","\\u0073uffix":"冲突"}', start + '<think>思考过程', start + '错误\\uDE00',
+  ]) assert.equal(partialSuffix(prefix, raw), undefined, raw)
+  assert.equal(partialSuffix('请提', start + '交'), undefined)
+  assert.equal(partialSuffix(prefix, start + 'DeepSeek', [], custom), undefined)
 })

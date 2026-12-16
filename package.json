@@ -1,6 +1,6 @@
 {
   "name": "dsh-prompt-assist",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "结合 DSH 当前会话预览提示词改写，按 Tab 预测下一句或采纳灰字续写。",
   "type": "module",
   "main": "./index.js",
@@ -14,6 +14,7 @@
   "files": [
     "index.js",
     "policy.js",
+    "usage.js",
     "client.js",
     "icon.svg",
     "cordis.patch.yml",

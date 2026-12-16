@@ -36,7 +36,7 @@ function desktop(storage = new Map()) {
       addEventListener(name, fn) { if (name === 'storage') listeners.add(fn) },
       removeEventListener(name, fn) { if (name === 'storage') listeners.delete(fn) },
     },
-    URL, AbortController,
+    URL, AbortController, TextDecoder, crypto: globalThis.crypto,
     setTimeout(fn, ms) { timers.set(fn, ms); return fn },
     clearTimeout(fn) { timers.delete(fn) },
     document,
@@ -45,6 +45,12 @@ function desktop(storage = new Map()) {
         payload: JSON.parse(init.body), signal: init.signal,
         // Deliberately return even after abort to test stale network results.
         reply: data => resolve({ ok: true, json: async () => data }),
+        stream() {
+          let controller
+          const body = new ReadableStream({ start(c) { controller = c } })
+          resolve(new Response(body, { headers: { 'content-type': 'application/x-ndjson; charset=utf-8' } }))
+          return controller
+        },
         finish: text => resolve({ ok: true, json: async () => ({ status: 'ready', intent: '整理', rewrite: text }) }),
       }))
     },
@@ -68,8 +74,8 @@ function desktop(storage = new Map()) {
   }
   return {
     mount, requests, storage, localStorage, document,
-    tick() {
-      for (const [fn, ms] of [...timers]) if (ms === 2500) { timers.delete(fn); fn() }
+    tick(delay = 2500) {
+      for (const [fn, ms] of [...timers]) if (ms === delay) { timers.delete(fn); fn() }
     },
     sync(key) { listeners.forEach(fn => fn({ key, storageArea: localStorage })) },
     dispose() { cleanup.forEach(fn => fn?.()); assert.equal(listeners.size, 0) },
@@ -283,7 +289,10 @@ test('空框需要上下文，第一次 Tab 只预览，再次采纳时只写草
   assert.ok(ui.press())
   assert.ok(ui.press())
   assert.equal(ui.requests.length, 1)
+  const { scope } = ui.requests[0].payload
+  assert.match(scope, /^[a-f0-9]{32}$/)
   assert.deepEqual(ui.requests[0].payload, { provider: 'p', model: 'm', mode: 'next', draft: '',
+    scope, count: 3, stream: true,
     history: [{ role: 'user', text: '会议记录' }, { role: 'assistant', text: '会议安排' }] })
   ui.requests[0].reply({ status: 'keep', suffix: '请整理待办事项。' })
   await flush()
@@ -397,4 +406,329 @@ test('方向键移开光标时立即撤回灰字，不等待编辑器的异步�
   assert.equal(ui.insertions.length, 0)
   ui.unbind()
   assert.equal(ui.handlers.size, 0)
+})
+
+const frame = event => Buffer.from(JSON.stringify(event) + '\n', 'utf8')
+const delta = suffix => frame({ type: 'delta', suffix })
+const done = (suffix, extra = {}) => frame({ type: 'done', status: 'keep', suffix, ...extra })
+const ghostText = ui => JSON.parse(ui.attributes.get('--dpa-suffix') ?? 'null')
+
+test('跨 UTF-8 字节和多行分包只展示完整增量，提前 Tab 不采纳，done 后只插入终稿', async () => {
+  const ui = composer()
+  assert.ok(ui.press())
+  const stream = ui.requests[0].stream()
+  const first = delta('请整')
+  const split = first.indexOf('请') + 1
+  assert.ok(split > 1)
+  stream.enqueue(first.subarray(0, split))
+  await flush()
+  assert.equal(ghostText(ui), null)
+  assert.ok(ui.press())
+  assert.equal(ui.requests.length, 1)
+  stream.enqueue(first.subarray(split))
+  await flush()
+  assert.equal(ui.ctrl.get().status, 'loading')
+  assert.equal(ghostText(ui), '请整')
+  assert.ok(ui.attributes.has('data-dpa-streaming'))
+  assert.ok(ui.press())
+  assert.deepEqual(ui.insertions, [])
+  stream.enqueue(Buffer.concat([delta('请整理'), delta('请整理要点')]))
+  await flush()
+  assert.equal(ghostText(ui), '请整理要点')
+  stream.enqueue(delta(''))
+  await flush()
+  assert.equal(ghostText(ui), null)
+  assert.equal(ui.attributes.has('data-dpa-streaming'), false)
+  stream.enqueue(done('请整理要点。', { cached: true }).subarray(0, -1))
+  stream.close()
+  await flush()
+  assert.equal(ui.ctrl.get().status, 'ghost')
+  assert.equal(ui.ctrl.get().cached, true)
+  assert.equal(ghostText(ui), '请整理要点。')
+  assert.ok(ui.press())
+  assert.deepEqual(ui.insertions, [{ text: '请整理要点。', start: 0, end: 0, draftRev: 12 }])
+  assert.equal(ui.attributes.size, 0)
+})
+
+test('继续编辑时取消旧流，迟到的 delta 和 done 都不能覆盖新续写', async () => {
+  const ui = composer()
+  ui.ctrl.toggleAuto()
+  ui.state.update({ draft: '整理', draftRev: 13 })
+  ui.app.tick()
+  const old = ui.requests[0].stream()
+  old.enqueue(delta('上一段'))
+  await flush()
+  assert.equal(ghostText(ui), '上一段')
+  assert.ok(ui.press())
+  assert.equal(ui.insertions.length, 0)
+  ui.state.update({ draft: '整理会议', draftRev: 14 })
+  assert.ok(ui.requests[0].signal.aborted)
+  assert.equal(ghostText(ui), null)
+  ui.app.tick()
+  const current = ui.requests[1].stream()
+  current.enqueue(delta('记录'))
+  await flush()
+  assert.equal(ghostText(ui), '记录')
+  old.enqueue(Buffer.concat([delta('过时的临时结果'), done('过时的最终结果')]))
+  old.close()
+  await flush()
+  assert.equal(ghostText(ui), '记录')
+  current.enqueue(done('记录中的要点。'))
+  current.close()
+  await flush()
+  assert.ok(ui.press())
+  assert.deepEqual(ui.insertions, [{ text: '记录中的要点。', start: 4, end: 4, draftRev: 14 }])
+})
+
+test('截断的 NDJSON 流没有终态，撤下预览并禁止写入', async () => {
+  const ui = composer()
+  assert.ok(ui.press())
+  const stream = ui.requests[0].stream()
+  stream.enqueue(delta('未完成的文字'))
+  await flush()
+  assert.equal(ghostText(ui), '未完成的文字')
+  stream.close()
+  await flush()
+  assert.equal(ui.ctrl.get().status, 'incomplete')
+  assert.equal(ghostText(ui), null)
+  ui.ctrl.adopt(ui.actions, true)
+  assert.deepEqual(ui.insertions, [])
+})
+
+test('Alt+上下键在去重后的多个候选间循环，采纳所选内容且不追加请求', async () => {
+  const ui = composer()
+  const items = ['列出要点。', '列出待办。', '按议题整理。']
+  assert.ok(ui.press())
+  ui.requests[0].reply({ status: 'keep', suffix: items[0], candidates: [items[0], items[0], ...items.slice(1)] })
+  await flush()
+  assert.equal(ghostText(ui), items[0])
+  assert.equal(ui.press('ArrowDown'), false)
+  assert.equal(ui.press('ArrowDown', { altKey: true, isComposing: true }), false)
+  ui.attributes.set('aria-activedescendant', 'host-menu')
+  assert.equal(ui.press('ArrowDown', { altKey: true }), false)
+  ui.attributes.delete('aria-activedescendant')
+  assert.equal(ghostText(ui), items[0])
+  for (const [key, index] of [['ArrowUp', 2], ['ArrowDown', 0], ['ArrowDown', 1]]) {
+    assert.ok(ui.press(key, { altKey: true }))
+    ui.handlers.get('keyup')({ key, altKey: true })
+    assert.equal(ghostText(ui), items[index])
+    assert.equal(ui.ctrl.get().index, index)
+  }
+  assert.ok(ui.press())
+  assert.equal(ui.insertions[0].text, items[1])
+  assert.equal(ui.requests.length, 1)
+  assert.equal(ui.press('ArrowDown', { altKey: true }), false)
+})
+
+test('相关性筛选纳入较早但相关的需求，保留最近一问一答并按时间排序', async () => {
+  const old = '青松团队云雀计划的交付重点'
+  const nodes = [user(old), user('蛋糕'), user('飞机'), user('火车'), user('自行车'),
+    user('下一步'), assistant('请明确主题')]
+  const ui = composer('概括青松团队云雀计划', nodes)
+  const inspect = async () => {
+    const pending = ui.ctrl.run()
+    const request = ui.requests.at(-1)
+    request.finish('示例')
+    await pending
+    return request.payload.history.map(row => row.text)
+  }
+  assert.deepEqual(await inspect(), [old, '飞机', '火车', '自行车', '下一步', '请明确主题'])
+  ui.state.update({ draft: '介绍交通工具', draftRev: 13 })
+  assert.deepEqual(await inspect(), ['蛋糕', '飞机', '火车', '自行车', '下一步', '请明确主题'])
+})
+
+test('仅继承旧包的三个开关，新包设置优先，不迁移学习记录或内容', () => {
+  const legacy = 'dsh-prompt-optimizer.'
+  const modern = 'dsh-prompt-assist.'
+  const values = new Map([
+    [legacy + 'autoPreview.v1', 'true'], [legacy + 'tab.v1', 'false'], [legacy + 'context.v1', 'false'],
+    [legacy + 'learning.v1', 'true'], [legacy + 'counts.v1', '{"accepted":9}'],
+  ])
+  const original = new Map(values)
+  const a = desktop(values).mount()
+  assert.equal(a.ctrl.get().auto, true)
+  assert.equal(a.ctrl.get().context, false)
+  assert.equal(a.ctrl.get().tab, false)
+  assert.equal(a.ctrl.get().learn, false)
+  assert.equal(a.ctrl.get().profile.accepted, 0)
+  assert.deepEqual(values, original)
+  a.ctrl.toggleTab()
+  a.ctrl.toggleContext()
+  a.ctrl.toggleAuto()
+  for (const [k, v] of original) assert.equal(values.get(k), v)
+  assert.equal(values.get(modern + 'autoPreview.v1'), 'false')
+  const b = desktop(values).mount()
+  assert.equal(b.ctrl.get().auto, false)
+  assert.equal(b.ctrl.get().context, true)
+  assert.equal(b.ctrl.get().tab, true)
+})
+
+test('自选预测模型只用于灰字，规则仅用于改写，术语贯穿各入口，延时可设置', async () => {
+  const ui = composer('', [])
+  const groups = [{ id: 'custom', name: '自选', models: [{ id: 'quick', name: '快速模型' }] }]
+  ui.directory.update({ groups })
+  const options = {
+    route: JSON.stringify(['custom', 'quick']), count: 2, delay: 1200,
+    rules: '保留产品名称，省去重复表述。', terms: ['云雀计划', '青松团队'],
+  }
+  assert.ok(ui.ctrl.saveOptions(options))
+  assert.equal(ui.ctrl.saveOptions({ ...options, count: 4 }), false)
+  assert.equal(ui.ctrl.saveOptions({ ...options, route: 'missing' }), false)
+  ui.ctrl.toggleAuto()
+  ui.state.update({ draft: '请把', draftRev: 13 })
+  ui.app.tick(2500)
+  assert.equal(ui.requests.length, 0)
+  ui.app.tick(1200)
+  const { scope } = ui.requests[0].payload
+  assert.match(scope, /^[a-f0-9]{32}$/)
+  const inline = { scope, count: 2, provider: 'custom', model: 'quick', terms: options.terms, stream: true }
+  assert.deepEqual(ui.requests[0].payload, { ...inline, draft: '请把', mode: 'complete' })
+  ui.ctrl.close()
+  ui.state.update({ draft: '请把这段会议记录', draftRev: 14 })
+  ui.app.tick(1200)
+  assert.deepEqual(ui.requests[1].payload, { ...inline, draft: '请把这段会议记录', mode: 'both', rules: options.rules })
+  const manual = ui.ctrl.run()
+  assert.deepEqual(ui.requests[2].payload, { scope, draft: '请把这段会议记录',
+    provider: 'p', model: 'm', rules: options.rules, terms: options.terms })
+  ui.requests[2].finish('请整理会议记录')
+  await manual
+  const other = ui.app.mount('b')
+  const pending = other.ctrl.run()
+  assert.notEqual(ui.requests[3].payload.scope, scope)
+  ui.requests[3].finish('请整理会议记录')
+  await pending
+  ui.state.update({ draft: '', draftRev: 15 })
+  ui.ctrl.setNodes([user('工作计划')])
+  assert.ok(ui.press())
+  assert.deepEqual(ui.requests[4].payload, { ...inline, draft: '', mode: 'next', history: [{ role: 'user', text: '工作计划' }] })
+  ui.ctrl.close()
+  ui.directory.update({ groups: [] })
+  assert.ok(ui.press())
+  assert.equal(ui.ctrl.get().status, 'missing')
+  assert.equal(ui.requests.length, 5)
+  const reopened = desktop(ui.app.storage).mount()
+  assert.deepEqual(structuredClone(reopened.ctrl.get().options), options)
+})
+
+test('学习默认关闭，主动开启后仅记录聚合数值，采纳三次才使用偏好，清空即失效', async () => {
+  const ui = composer()
+  const profileKey = 'dsh-prompt-assist.counts.v1'
+  const ask = async () => {
+    assert.ok(ui.press())
+    const request = ui.requests.at(-1)
+    request.reply({ status: 'keep', suffix: '请列出蓝图中的待办事项。' })
+    await flush()
+    return request.payload
+  }
+  await ask()
+  assert.ok(ui.press())
+  assert.equal(ui.app.storage.has(profileKey), false)
+  ui.ctrl.toggleLearn()
+  assert.equal(ui.ctrl.get().learn, true)
+  await ask()
+  assert.ok(ui.press('Escape'))
+  assert.equal(ui.ctrl.get().profile.accepted, 0)
+  for (let n = 1; n <= 3; n++) {
+    assert.equal((await ask()).style, undefined)
+    assert.ok(ui.press())
+    assert.equal(ui.ctrl.get().profile.accepted, n)
+  }
+  const totals = { shown: 4, accepted: 3, polite: 3, short: 3, full: 3, tab: 3, revised: 0 }
+  assert.deepEqual(JSON.parse(ui.app.storage.get(profileKey)), totals)
+  assert.deepEqual([...ui.app.storage.keys()].sort(), [profileKey, 'dsh-prompt-assist.learning.v1'])
+  assert.deepEqual({ ...desktop(ui.app.storage).mount().ctrl.get().profile }, totals)
+  assert.ok(ui.press())
+  const trained = ui.requests.at(-1)
+  assert.deepEqual(trained.payload.style, { tone: 'polite', length: 'short', punctuation: 'full' })
+  assert.equal(trained.payload.profile, undefined)
+  assert.equal(trained.payload.accepted, undefined)
+  trained.reply({ status: 'keep', suffix: '整理待办', candidates: ['整理待办', '请整理待办。'] })
+  await flush()
+  assert.equal(ghostText(ui), '请整理待办。')
+  ui.ctrl.close()
+  ui.ctrl.toggleLearn()
+  const before = ui.app.storage.get(profileKey)
+  assert.equal((await ask()).style, undefined)
+  assert.ok(ui.press())
+  assert.equal(ui.app.storage.get(profileKey), before)
+  ui.ctrl.toggleLearn()
+  ui.ctrl.clearProfile()
+  assert.ok(Object.values(JSON.parse(ui.app.storage.get(profileKey))).every(x => x === 0))
+  assert.equal((await ask()).style, undefined)
+})
+
+test('学习只把成功写回的全文优化计入采纳，保留或写入失败不计', async () => {
+  const ui = composer('重复的草稿内容')
+  ui.ctrl.toggleLearn()
+  for (const result of ['keep', 'stale', 'adopt']) {
+    const run = ui.ctrl.run()
+    ui.requests.at(-1).finish('请整理草稿。')
+    await run
+    if (result === 'keep') ui.ctrl.close()
+    else ui.ctrl.adopt({ insertText: () => result === 'adopt' })
+  }
+  assert.deepEqual({ ...ui.ctrl.get().profile },
+    { shown: 3, accepted: 1, polite: 1, short: 1, full: 1, tab: 0, revised: 1 })
+})
+
+test('在设置里开启自动预览不会提交已有草稿，返回输入框继续编辑后才发起请求', () => {
+  const ui = composer('这条草稿还没有编辑过')
+  ui.ctrl.settings()
+  ui.ctrl.toggleAuto()
+  ui.app.tick()
+  assert.equal(ui.requests.length, 0)
+  assert.equal(ui.ctrl.get().status, 'setup')
+  ui.ctrl.close()
+  ui.app.tick()
+  assert.equal(ui.requests.length, 0)
+  ui.state.update({ draft: '这是之后编辑的内容', draftRev: 13 })
+  ui.app.tick()
+  assert.equal(ui.requests.length, 1)
+  assert.equal(ui.requests[0].payload.draft, '这是之后编辑的内容')
+})
+
+// Test the exact function loaded by the DSH client without publishing a new
+// runtime export or requiring a second implementation of the diff algorithm.
+function loadDiff() {
+  const window = { __ModuleLoader__: { load({ factory }) { factory(() => ({})) } } }
+  runInNewContext(source.replace('const React =', 'window.__diffParts = diffParts; const React ='), {
+    URL, window, document: { baseURI: 'https://local.invalid/' },
+  })
+  return (before, after) => structuredClone(window.__diffParts(before, after))
+}
+
+test('改写差异支持空串、纯插入、纯删除和相同文本', () => {
+  const diff = loadDiff()
+  assert.deepEqual(diff('', ''), [])
+  assert.deepEqual(diff('', '新内容'), [{ tag: 'ins', text: '新内容' }])
+  assert.deepEqual(diff('旧内容', ''), [{ tag: 'del', text: '旧内容' }])
+  assert.deepEqual(diff('不变', '不变'), [{ tag: 'span', text: '不变' }])
+})
+
+test('改写差异不拆分同一高代理项开头的两个不同 emoji', () => {
+  const diff = loadDiff()
+  assert.deepEqual(diff('标记😀事项', '标记😃事项'), [
+    { tag: 'span', text: '标记' }, { tag: 'del', text: '😀' },
+    { tag: 'ins', text: '😃' }, { tag: 'span', text: '事项' },
+  ])
+})
+
+test('短文本差异保留中间公共片段，按增删投影可还原原稿和改写', () => {
+  const diff = loadDiff()
+  const before = '甲会议记录乙\n整理摘要丙'
+  const after = '丁会议记录戊\n整理摘要己'
+  const parts = diff(before, after)
+  assert.deepEqual(parts.filter(p => p.tag === 'span').map(p => p.text), ['会议记录', '\n整理摘要'])
+  assert.equal(parts.filter(p => p.tag !== 'ins').map(p => p.text).join(''), before)
+  assert.equal(parts.filter(p => p.tag !== 'del').map(p => p.text).join(''), after)
+})
+
+test('大段替换退化为整块差异，保留共同首尾与所有内容', () => {
+  const diff = loadDiff()
+  const a = '甲'.repeat(1750) + '中间' + '乙'.repeat(1750)
+  const b = '丙'.repeat(1750) + '中间' + '丁'.repeat(1750)
+  assert.deepEqual(diff('前' + a + '后', '前' + b + '后'), [
+    { tag: 'span', text: '前' }, { tag: 'del', text: a },
+    { tag: 'ins', text: b }, { tag: 'span', text: '后' },
+  ])
 })

@@ -6,12 +6,14 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const url = new URL('/api/dsh-prompt-assist/preview', document.baseURI).href
     const messages = {
-      setup: '在任一会话更改下方设置，其他会话同步生效，重启后保留。',
+      budget: '今日 Token 预算不足，本次未调用模型。可在设置的「用量与预算」中调整。',
+      storage: '暂时无法记录用量，本次已暂停。请检查本地存储后重试。',
+      missing: '选定的预测模型不可用。请在设置里更换，或选「跟随当前会话」。',
       uncertain: '暂时无法判断下一步。可以先写几个字，再试试续写。',
       loading: '正在识别意图并整理表达…',
       keep: '建议保留原文。当前表述已清楚，或需要更多上下文才能改写。',
       changed: '改写可能改变原意或遗漏关键内容，已保留原文。',
-      input: '仅支持 1 至 4000 个字符的普通文本。请检查草稿内容。',
+      input: '请检查草稿或设置是否含敏感信息，草稿应为 4000 字符以内的普通文本。',
       rich: '含附件、引用或命令的草稿不参与优化，以免丢失内容。',
       locked: '输入框暂时不可编辑，原文已保留。',
       model: '模型调用失败。请检查当前模型和账号状态，或稍后重试。',
@@ -40,11 +42,10 @@ window.__ModuleLoader__.load({
 
     // Only project the active session's loaded chat when making a request.
     // No pending items, tool turns, reasoning, images, or session metadata.
-    function historyFor(nodes, registry) {
+    function historyFor(nodes, registry, draft = '') {
       const rows = []
-      let room = 5000
       const evaluate = registry?.createEvaluator()
-      for (let i = nodes.length - 1; i >= 0 && rows.length < 6 && room > 0 && i >= nodes.length - 60; i--) {
+      for (let i = nodes.length - 1; i >= 0 && rows.length < 20 && i >= nodes.length - 60; i--) {
         const node = nodes[i]
         if (!node?.messageId || node.interrupted) continue
         let role, blocks
@@ -63,52 +64,197 @@ window.__ModuleLoader__.load({
         } catch { continue }
         // Check whole messages before truncating, and never split a surrogate pair.
         if (/(?:password|passwd|api[_ -]?key|secret|access[_ -]?token|authorization|密码|密钥|验证码|令牌)\s*["']?\s*[:=：]|\bbearer\s+\S+|\b(?:sk-|ghp_|github_pat_)[\w-]{8,}|-----BEGIN .*PRIVATE KEY|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\d{11,}/iu.test(text)) continue
-        const excerpt = text.slice(0, Math.min(room, 1000)).replace(/[\uD800-\uDBFF]$/, '').trimEnd()
-        if (excerpt) { rows.unshift({ role, text: excerpt }); room -= excerpt.length }
+        const excerpt = text.slice(0, 1000).replace(/[\uD800-\uDBFF]$/, '').trimEnd()
+        if (excerpt) rows.push({ role, text: excerpt })
       }
-      return rows
+      return chooseHistory(rows, draft)
     }
 
-    // Preserve the original auto-preview preference across upgrades.
+    const usageUrl = new URL('/api/dsh-prompt-assist/usage', document.baseURI).href
+    const sendRequest = (uri, opts) => (globalThis.__DSH_TRANSPORT__?.fetch ?? globalThis.fetch.bind(globalThis))(uri, opts)
+    const optionsDefault = { route: '', count: 3, delay: 2500, rules: '', terms: [] }
+
+    // Sample recent human requirements ahead of short assistant fragments.
+    // Use lexical overlap only for ranking. Never send the ranking or skipped nodes.
+    function tokensOf(text) {
+      const words = text.toLowerCase().match(/[a-z0-9_.-]{2,}|[\p{Script=Han}]+/gu) ?? []
+      const keys = new Set()
+      for (const w of words) {
+        if (!/^\p{Script=Han}/u.test(w)) keys.add(w)
+        else for (let i = 1; i < w.length; i++) keys.add(w.slice(i - 1, i + 1))
+      }
+      return keys
+    }
+    function chooseHistory(rows, draft) {
+      const latest = rows.find(x => x.role === 'user')
+      const query = tokensOf(draft + ' ' + (latest?.text ?? ''))
+      const ranked = rows.map((row, i) => {
+        let overlap = 0
+        for (const key of tokensOf(row.text)) if (query.has(key)) overlap++
+        const human = row.role === 'user'
+        const score = (i < 2 ? 100 : 0) + (row === latest ? 90 : 0)
+          + (human ? 9 : 0) + Math.min(6, overlap) - i
+        return { ...row, i, score }
+      }).sort((a, b) => b.score - a.score)
+      let room = 5000
+      const selected = []
+      for (const row of ranked) {
+        if (!room || selected.length === 6) break
+        const text = row.text.slice(0, room).replace(/[\uD800-\uDBFF]$/, '').trimEnd()
+        if (text) { selected.push({ ...row, text }); room -= text.length }
+      }
+      return selected.sort((a, b) => b.i - a.i).map(({ role, text }) => ({ role, text }))
+    }
+
+    function modelChoices(directory) {
+      return (directory.getSnapshot().groups ?? []).flatMap(g => g.models.map(m => ({
+        route: JSON.stringify([g.id, m.id]), provider: g.id, model: m.id,
+        label: (m.name || m.id) + ' · ' + (g.name || g.id),
+      })))
+    }
+
+    const counters = ['shown', 'accepted', 'polite', 'short', 'full', 'tab', 'revised']
+    function counts(data = {}) {
+      return Object.fromEntries(counters.map(k => [k, Number.isSafeInteger(data?.[k]) && data[k] > 0 ? data[k] : 0]))
+    }
+    function traits(text) {
+      return {
+        polite: /^(请|帮我|麻烦|能否|可以|请问|please\b|could you\b|would you\b)/iu.test(text.trim()),
+        short: Array.from(text.trim()).length <= 36, full: /[。！？.!?]$/u.test(text.trim()),
+      }
+    }
+    function learned(p) {
+      if (p.accepted < 3) return {}
+      const result = {}
+      for (const [metric, name, yes, no] of [
+        ['polite', 'tone', 'polite', 'direct'], ['short', 'length', 'short', 'normal'],
+        ['full', 'punctuation', 'full', 'plain'],
+      ]) {
+        const ratio = p[metric] / p.accepted
+        if (ratio >= 0.67 || ratio <= 0.33) result[name] = ratio >= 0.67 ? yes : no
+      }
+      return result
+    }
+    function rankCandidates(items, draft, style) {
+      if (!style) return items
+      const score = item => {
+        const t = traits(draft + item)
+        return Number(style.length && t.short === (style.length === 'short') || false) +
+          Number(style.punctuation && t.full === (style.punctuation === 'full') || false) +
+          Number(style.tone && t.polite === (style.tone === 'polite') || false)
+      }
+      return items.sort((a, b) => score(b) - score(a))
+    }
+    function validOptions(o) {
+      if (!o || typeof o.route !== 'string' || o.route.length > 3200 ||
+          ![1, 2, 3].includes(o.count) || ![800, 1200, 1800, 2500, 4000].includes(o.delay) ||
+          typeof o.rules !== 'string' || o.rules.length > 600 ||
+          !Array.isArray(o.terms) || o.terms.length > 32 ||
+          o.terms.some(t => typeof t !== 'string' || !t.trim() || t.length > 64 || /[\r\n]/.test(t))) return false
+      return true
+    }
+
     function createPreference(ctx) {
-      const keys = { auto: 'autoPreview.v1', tab: 'tab.v1', context: 'context.v1' }
+      const keys = { auto: 'autoPreview.v1', tab: 'tab.v1', context: 'context.v1',
+        learn: 'learning.v1', options: 'options.v1', profile: 'counts.v1' }
       const key = name => 'dsh-prompt-assist.' + keys[name]
       const observers = new Set()
       function read(name) {
         try {
-          const raw = window.localStorage.getItem(key(name))
-          return raw === null ? name !== 'auto' : raw === 'true'
-        } catch { return false }
+          let raw = window.localStorage.getItem(key(name))
+          // The previous local build used a different package name. Inherit
+          // just the three boolean preferences, without changing the old keys.
+          if (raw === null && ['auto','tab','context'].includes(name)) {
+            raw = window.localStorage.getItem('dsh-prompt-optimizer.' + keys[name])
+          }
+          if (name === 'options') {
+            const parsed = JSON.parse(raw || 'null')
+            return validOptions(parsed) ? parsed : optionsDefault
+          }
+          if (name === 'profile') return counts(JSON.parse(raw || '{}'))
+          return raw === null ? name === 'tab' || name === 'context' : raw === 'true'
+        } catch { return name === 'profile' ? counts() : name === 'options' ? optionsDefault : false }
       }
-      let value = { auto: read('auto'), tab: read('tab'), context: read('context'), saveError: false }
+      let value = { ...Object.fromEntries(Object.keys(keys).map(k => [k, read(k)])), saveError: false }
       function update(changes) {
         value = { ...value, ...changes }
         for (const notify of observers) notify()
       }
       function onStorage(event) {
+        const patch = {}
         for (const name of Object.keys(keys)) {
-          if (event.key === key(name) || event.key === null) update({ [name]: read(name) })
+          if (event.key === key(name) || event.key === null) patch[name] = read(name)
         }
+        if (Object.keys(patch).length) update(patch)
       }
       ctx.effect(() => {
         window.addEventListener('storage', onStorage)
         return () => window.removeEventListener('storage', onStorage)
       })
+      function set(name, v) {
+        if (name === 'options' && !validOptions(v)) return false
+        try { window.localStorage.setItem(key(name), JSON.stringify(v)) }
+        catch {
+          update({ ...(typeof v === 'boolean' ? { [name]: false } : {}), saveError: true })
+          return false
+        }
+        update({ [name]: v, saveError: false })
+        return true
+      }
       return {
         get: () => value,
-        subscribe(fn) {
-          observers.add(fn)
-          return () => observers.delete(fn)
-        },
-        set(name, enabled) {
-          try { window.localStorage.setItem(key(name), String(enabled)) }
-          catch { return update({ [name]: false, saveError: true }) }
-          update({ [name]: enabled, saveError: false })
+        subscribe(fn) { observers.add(fn); return () => observers.delete(fn) },
+        set,
+        record(type, text) {
+          if (!value.learn) return
+          const p = read('profile')
+          if (type === 'shown') p.shown++
+          else {
+            p.accepted++
+            p[type]++
+            for (const [k, present] of Object.entries(traits(text))) if (present) p[k]++
+          }
+          set('profile', p)
         },
       }
     }
 
+    function validSuffix(text) {
+      return typeof text === 'string' && text.trim() && text.length <= 160 &&
+        !/[\x00-\x1f\x7f\u2028\u2029\u202A-\u202E\u2066-\u2069]/u.test(text)
+    }
+    async function consume(response, onDelta) {
+      if (!response.headers?.get('content-type')?.includes('ndjson')) return response.json()
+      const reader = response.body?.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      function line(raw) {
+        const row = JSON.parse(raw)
+        if (row?.type === 'done') return row
+        if (row?.type === 'delta') onDelta(validSuffix(row.suffix) ? row.suffix : '')
+      }
+      try {
+        while (reader) {
+          const { done, value } = await reader.read()
+          buffer += decoder.decode(value, { stream: !done })
+          if (buffer.length > 512000) throw new Error('response too large')
+          const lines = buffer.split('\n')
+          buffer = lines.pop()
+          if (done) lines.push(buffer)
+          for (const raw of lines) {
+            if (!raw.trim()) continue
+            const result = line(raw)
+            if (result) return result
+          }
+          if (done) break
+        }
+        return { status: 'incomplete' }
+      } finally { reader?.releaseLock() }
+    }
+
     function createController(shell, directory, preference, registry) {
+      const scope = globalThis.crypto?.randomUUID?.().replaceAll('-', '') ??
+        Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('')
       let snapshot = { status: 'idle', ...preference.get() }
       const listeners = new Set()
       let detach, timer, active, lastInput, lastRoute, editor, actions
@@ -119,8 +265,11 @@ window.__ModuleLoader__.load({
       function show(status, extra = {}) {
         snapshot = { status, ...extra, ...preference.get() }
         if (editor) {
-          if (snapshot.suffix) {
-            editor.style.setProperty('--dpa-suffix', JSON.stringify(snapshot.suffix))
+          const hint = snapshot.suffix || snapshot.partial
+          if (snapshot.partial) editor.setAttribute('data-dpa-streaming', '')
+          else editor.removeAttribute('data-dpa-streaming')
+          if (hint) {
+            editor.style.setProperty('--dpa-suffix', JSON.stringify(hint))
             editor.setAttribute('data-dpa-ghost', '')
           } else {
             editor.removeAttribute('data-dpa-ghost')
@@ -137,9 +286,9 @@ window.__ModuleLoader__.load({
       function close() { cancel(); show('idle') }
       function refreshPreference() {
         const pref = preference.get()
-        if (!pref.auto) clearTimeout(timer)
+        if (!pref.auto || pref.options !== snapshot.options) clearTimeout(timer)
         if (snapshot.status !== 'setup' && (
-            (!pref.auto && snapshot.automatic) || pref.context !== snapshot.context ||
+            pref.options !== snapshot.options || pref.learn !== snapshot.learn || (!pref.auto && snapshot.automatic) || pref.context !== snapshot.context ||
             (!pref.tab && snapshot.inline))) return close()
         snapshot = { ...snapshot, ...pref }
         publish()
@@ -158,7 +307,7 @@ window.__ModuleLoader__.load({
         timer = setTimeout(() => {
           if (snapshot.auto && !document.hidden && document.hasFocus() &&
               !editor?.hasAttribute('data-composer-composing')) void run(true)
-        }, 2500)
+        }, snapshot.options.delay)
       }
       function sync() {
         const input = shell.state.getSnapshot()
@@ -210,47 +359,59 @@ window.__ModuleLoader__.load({
       }
       async function run(automatic = false, nextHistory) {
         const input = shell.state.getSnapshot()
-        const route = routeFor(directory)
         const next = !!nextHistory
-        const reason = blocked(shell, input, next) || (!route && 'unavailable')
+        const inline = next || (automatic && snapshot.tab && atEnd(input))
+        const { options, learn, profile } = snapshot
+        const route = inline && options.route
+          ? modelChoices(directory).find(o => o.route === options.route) : routeFor(directory)
+        const reason = blocked(shell, input, next) || (!route && (inline && options.route ? 'missing' : 'unavailable'))
         if (reason) {
-          if (!automatic) { cancel(); show(reason) }
+          if (!automatic || reason === 'missing') { cancel(); show(reason) }
           return
         }
-        const inline = next || (automatic && snapshot.tab && atEnd(input))
         const short = input.draft.trim().length < 6
         if (automatic && !inline && short) return
         const mode = next ? 'next' : inline ? (short ? 'complete' : 'both') : 'rewrite'
-        const history = nextHistory ?? (snapshot.context ? historyFor(nodes, registry) : [])
-        const body = { ...route, draft: input.draft }
-        if (mode !== 'rewrite') body.mode = mode
+        const history = nextHistory ?? (snapshot.context ? historyFor(nodes, registry, input.draft) : [])
+        const body = { provider: route.provider, model: route.model, draft: input.draft, scope }
+        if (inline) Object.assign(body, { mode, count: options.count, stream: true })
         if (history.length) body.history = history
+        if (options.rules && (mode === 'rewrite' || mode === 'both')) body.rules = options.rules
+        if (options.terms.length) body.terms = options.terms
+        const style = learn && learned(profile)
+        if (style && Object.keys(style).length) body.style = style
         cancel()
         const task = new AbortController()
         active = task
         show('loading', { automatic, inline, next })
         const timeout = setTimeout(() => {
           if (active === task) { cancel(); show('timeout') }
-        }, next || mode === 'complete' ? 15000 : 38000)
+        }, next || mode === 'complete' ? 18000 : 40000)
         try {
-          const send = globalThis.__DSH_TRANSPORT__?.fetch ?? globalThis.fetch.bind(globalThis)
-          const response = await send(url, {
+          const response = await sendRequest(url, {
             method: 'POST', headers: { 'content-type': 'application/json' },
             signal: task.signal, body: JSON.stringify(body),
           })
-          const data = await response.json()
+          const data = await consume(response, partial => {
+            if (active !== task || !inline || !response.ok || !atEnd(input)) return
+            show('loading', { automatic, inline, next, partial })
+          })
           if (active !== task || task.signal.aborted) return
           sync()
           if (active !== task) return
           const valid = response.ok && (data?.status === 'ready' || data?.status === 'keep')
-          const suffix = valid && inline && atEnd(input) && typeof data.suffix === 'string' &&
-            data.suffix.trim() && data.suffix.length <= 160 && !/[\r\n\t]/.test(data.suffix) ? data.suffix : null
-          const extra = { automatic, inline: !!suffix, suffix, rev: input.draftRev }
+          const suggestions = valid && inline && atEnd(input) ?
+            [data.suffix, ...(Array.isArray(data.candidates) ? data.candidates : [])].filter(validSuffix) : []
+          const candidates = rankCandidates([...new Set(suggestions)].slice(0, options.count), input.draft, style)
+          const suffix = candidates[0]
+          const extra = { automatic, inline: !!suffix, suffix, candidates, index: 0, rev: input.draftRev, cached: !!data?.cached }
           if (valid && data.status === 'ready' && mode !== 'next' && mode !== 'complete' &&
               typeof data.rewrite === 'string' && data.rewrite.trim() && typeof data.intent === 'string') {
-            show('ready', { ...extra, intent: data.intent, text: data.rewrite })
+            show('ready', { ...extra, original: input.draft, intent: data.intent, text: data.rewrite })
+            preference.record('shown')
           } else if (suffix) {
             show('ghost', extra)
+            preference.record('shown')
           } else if (valid && next) {
             show('uncertain')
           } else if (valid && automatic && inline) {
@@ -267,6 +428,12 @@ window.__ModuleLoader__.load({
           if (active === task) active = undefined
         }
       }
+      function cycle(step) {
+        const { candidates, index } = snapshot
+        if (!snapshot.suffix || candidates?.length < 2 || !atEnd(shell.state.getSnapshot())) return
+        const next = (index + candidates.length + step) % candidates.length
+        show(snapshot.status, { ...snapshot, index: next, suffix: candidates[next] })
+      }
       function adopt(target, append = false) {
         const preview = snapshot
         if (append ? !preview.suffix : preview.status !== 'ready') return
@@ -280,6 +447,7 @@ window.__ModuleLoader__.load({
           })
           if (!accepted) return show('stale')
           close()
+          preference.record(append ? 'tab' : 'revised', append ? input.draft + preview.suffix : preview.text)
           shell.focus()
         } finally { editing = false }
       }
@@ -291,8 +459,16 @@ window.__ModuleLoader__.load({
       function keydown(e) {
         // Bubble after Lexical so DSH's own command/reference menus get first choice.
         if (e.target !== editor || e.defaultPrevented || e.isComposing || e.keyCode === 229 ||
-            e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || !snapshot.tab ||
+            e.shiftKey || e.ctrlKey || e.metaKey || !snapshot.tab ||
             editor.hasAttribute('data-composer-composing')) return
+        if (e.altKey) {
+          if (snapshot.suffix && snapshot.candidates.length > 1 && atEnd(shell.state.getSnapshot()) && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+            e.preventDefault()
+            e.stopPropagation()
+            cycle(e.key === 'ArrowDown' ? 1 : -1)
+          }
+          return
+        }
         if (e.key === 'Escape' && snapshot.inline) {
           e.preventDefault()
           e.stopPropagation()
@@ -302,7 +478,7 @@ window.__ModuleLoader__.load({
         if (e.key !== 'Tab') return
         const input = shell.state.getSnapshot()
         if (!atEnd(input) || blocked(shell, input, true)) return
-        if (snapshot.suffix || snapshot.next) {
+        if (snapshot.suffix || (snapshot.inline && snapshot.status === 'loading')) {
           e.preventDefault()
           e.stopPropagation()
           if (!e.repeat && snapshot.suffix) adopt(actions, true)
@@ -325,6 +501,7 @@ window.__ModuleLoader__.load({
         // Lexical can publish its caret after the browser's selectionchange.
         // Navigation must also dismiss the suggestion when that event races.
         function onNavigation(e) {
+          if (e.altKey) return
           if (e.key === 'ArrowLeft' || e.key === 'ArrowUp' || e.key === 'Home') dismissInline()
           else selection()
         }
@@ -349,14 +526,19 @@ window.__ModuleLoader__.load({
       function toggle(name) {
         preference.set(name, !snapshot[name])
         show('setup')
-        if (name === 'auto' && snapshot.auto) schedule()
+        clearTimeout(timer)
       }
       function settings() {
         if (snapshot.status === 'setup') return close()
         cancel()
         show('setup')
       }
-      return { get, subscribe, run, close, settings, toggleAuto: () => toggle('auto'),
+      function saveOptions(options) {
+        if (options.route && !modelChoices(directory).some(m => m.route === options.route)) return false
+        return preference.set('options', options)
+      }
+      return { get, subscribe, run, close, settings, cycle, saveOptions, directory, toggleLearn: () => toggle('learn'),
+        clearProfile: () => preference.set('profile', counts()), toggleAuto: () => toggle('auto'),
         toggleTab: () => toggle('tab'), toggleContext: () => toggle('context'), adopt, bind, setNodes }
     }
 
@@ -370,22 +552,33 @@ window.__ModuleLoader__.load({
       return h('button', { type: 'button', title: label, 'aria-label': label, className: css,
         onClick: () => action() }, ...children)
     }
+    function Pager({ ctrl, index, total }) {
+      const arrow = (step, label, path) => h('button', {
+        type: 'button', title: label + ' · Alt + ' + (step < 0 ? '↑' : '↓'), 'aria-label': label,
+        onMouseDown: e => e.preventDefault(), onClick: () => ctrl.cycle(step),
+      }, icon(path, 13))
+      return h('span', { className: 'dpa-pager' },
+        arrow(-1, '上一个候选', 'm15 6-6 6 6 6'),
+        h('span', { 'aria-live': 'polite' }, index + 1, '/', total),
+        arrow(1, '下一个候选', 'm9 6 6 6-6 6'))
+    }
     function Toolbar({ optimizer: ctrl, inputActions, useConversation }) {
-      const { status, auto, context, suffix, next, inline } = React.useSyncExternalStore(ctrl.subscribe, ctrl.get)
+      const { status, auto, context, suffix, next, inline, index, candidates, partial, cached } =
+        React.useSyncExternalStore(ctrl.subscribe, ctrl.get)
       const mount = React.useRef(null)
       const nodes = useConversation(s => context ? s.views.get('chat')?.legacy?.nodes : undefined)
       React.useLayoutEffect(() => ctrl.bind(mount.current?.closest('[data-composer-seat]'), inputActions),
         [ctrl, inputActions])
       React.useLayoutEffect(() => ctrl.setNodes(nodes), [ctrl, nodes, inputActions])
       const busy = status === 'loading'
-      const action = busy ? ctrl.close : ctrl.run
-      const label = busy ? next ? '预测中' : inline ? '思考中' : '取消' : auto ? '自动' : '优化'
+      const label = busy ? partial ? '生成中' : next ? '预测中' : inline ? '思考中' : '取消' : auto ? '自动' : '优化'
       return h('span', { className: 'dpa-tools', ref: mount, 'data-on': auto || busy || !!suffix || status === 'ready' },
+        suffix && candidates.length > 1 && h(Pager, { ctrl, index, total: candidates.length }),
         suffix ? h('button', { type: 'button', className: 'dpa-accept',
-          title: 'Tab 采纳灰字，Esc 忽略', 'aria-label': '采纳续写',
+          title: (cached ? '已复用建议 · ' : '') + 'Tab 采纳灰字，Esc 忽略', 'aria-label': '采纳续写',
           onMouseDown: e => e.preventDefault(), onClick: () => ctrl.adopt(inputActions, true) },
           h('kbd', null, 'Tab'), '采纳') :
-        button(busy ? '取消优化' : '优化提示词', action, 'dpa-start',
+        button(busy ? '取消优化' : '优化提示词', busy ? ctrl.close : ctrl.run, 'dpa-start',
           spark(), h('span', { role: 'status' }, label)),
         button('提示词优化设置', ctrl.settings, 'dpa-options', icon('m6 9 6 6 6-6', 13)))
     }
@@ -394,30 +587,184 @@ window.__ModuleLoader__.load({
         h('label', null, h('input', { type: 'checkbox', checked, onChange }), label),
         h('span', null, hint))
     }
+    function field(label, type, props, children) {
+      return h('label', { className: 'dpa-field' }, label,
+        h(type, { 'aria-label': label, ...props }, children))
+    }
+    function choice(value, label) { return h('option', { key: value, value }, label) }
+
+    function Usage({ stats, budget, change, refresh, error }) {
+      if (!stats) return h('div', { role: 'status' }, error ? '用量读取失败。' : '正在读取用量…',
+        error && button('重试', refresh, 'dpa-plain', '重试'))
+      const used = stats.input + stats.output + stats.estimated
+      const number = n => n.toLocaleString('zh-CN')
+      const display = [['输入', stats.input], ['输出', stats.output], ['模型请求', stats.requests], ['缓存命中', stats.hits]]
+      return h('div', { className: 'dpa-usage' },
+        h('div', { className: 'dpa-row' }, h('strong', null, '今日用量 · ', stats.date),
+          h('span', null, number(used), stats.budget ? ' / ' + number(stats.budget) : '', ' Tokens'),
+          button('刷新用量', refresh, 'dpa-plain', '刷新')),
+        !!stats.budget && h('progress', { max: stats.budget, value: Math.min(used, stats.budget), 'aria-label': '今日已用' }),
+        h('div', { className: 'dpa-metrics' }, display.map(([label, n]) =>
+          h('div', { key: label }, label, h('strong', null, number(n))))),
+        !!stats.estimated && h('p', null, '含预留或估算 ', number(stats.estimated), ' Tokens，', stats.unknown, ' 次未返回完整用量。'),
+        field('每日 Token 预算', 'input', { type: 'number', min: 0, max: 100000000, step: 1,
+          value: budget ?? stats.budget, onChange: e => change(e.target.value) }),
+        h('div', { className: 'dpa-note' }, '填 0 不限额。仅统计本插件，同一 DSH 配置共享，按宿主本地日期重置。调用前先预留，实际用量以服务商为准。'))
+    }
+
+    function Settings({ ctrl, state }) {
+      const { auto, tab, context, learn, profile, options, saveError } = state
+      const [page, select] = React.useState(0)
+      const [edits, edit] = React.useState({})
+      const [budget, setBudget] = React.useState(null)
+      const [stats, setStats] = React.useState(null)
+      const [notice, notify] = React.useState('')
+      const [busy, setBusy] = React.useState(false)
+      const [failed, fail] = React.useState(false)
+      const pending = React.useRef(null)
+      const directory = ctrl.directory
+      React.useSyncExternalStore(fn => directory.subscribe(fn), () => directory.getSnapshot())
+      const choices = modelChoices(directory)
+      const current = { ...options, terms: options.terms.join('\n'), ...edits }
+      const input = (name, convert = String) => ({
+        value: current[name],
+        onChange: e => { edit({ ...edits, [name]: convert(e.target.value) }); notify('') },
+      })
+      async function usage(value) {
+        pending.current?.abort()
+        const task = pending.current = new AbortController()
+        const timer = setTimeout(() => task.abort(), 8000)
+        fail(false)
+        try {
+          const res = await sendRequest(usageUrl, { signal: task.signal, ...(value === undefined ? { method: 'GET' } :
+            { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ budget: value }) }) })
+          const data = await res.json()
+          if (!res.ok || !data?.stats) throw Error()
+          if (pending.current !== task) return false
+          setStats(data.stats)
+          return true
+        } catch {
+          if (pending.current === task) fail(true)
+          return false
+        } finally { clearTimeout(timer) }
+      }
+      React.useEffect(() => { void usage(); return () => pending.current?.abort() }, [])
+      async function save() {
+        if (busy) return
+        const terms = [...new Set(current.terms.split(/\r?\n/).map(t => t.trim()).filter(Boolean))]
+        const updated = { ...current, rules: current.rules.trim(), terms }
+        if (!validOptions(updated)) return notify('请检查规则和术语的长度及数量。')
+        if (budget !== null && (!/^\d+$/.test(budget) || Number(budget) > 100000000))
+          return notify('预算需为 0 至 100000000 的整数。')
+        if (Object.keys(edits).length && !ctrl.saveOptions(updated)) return notify('请检查可用模型及本地存储。')
+        edit({})
+        if (budget !== null) {
+          setBusy(true)
+          const ok = await usage(Number(budget))
+          setBusy(false)
+          if (!ok) return notify('预算未保存，请重试。')
+          setBudget(null)
+        }
+        notify('已保存')
+      }
+      const descriptors = { polite: '礼貌', direct: '直接', short: '简短', normal: '常规篇幅', full: '保留句末标点', plain: '省略句末标点' }
+      const style = Object.values(learned(profile)).map(k => descriptors[k]).join('、')
+      return h('div', { className: 'dpa-settings' },
+        h('nav', { 'aria-label': '提示词设置分类' }, ['常用', '规则与偏好', '用量与预算'].map((label, i) =>
+          h('button', { type: 'button', key: i, 'aria-pressed': page === i, onClick: () => select(i) }, label))),
+        h('div', { className: 'dpa-scroll' }, h('fieldset', { disabled: busy },
+          page === 0 && h(React.Fragment, null,
+            option('全局自动预览', auto, ctrl.toggleAuto, '停笔后自动请求。满 6 字可预览整段改写。'),
+            option('Tab 智能补全', tab, ctrl.toggleTab, '空框按 Tab 预测下一句。开启自动预览后，输入满 2 字可续写。'),
+            option('结合当前会话', context, ctrl.toggleContext, '优先参考最近的用户要求，最多 6 条正文。关闭后空框不预测。'),
+            option('学习输入偏好', learn, ctrl.toggleLearn, '只记录采纳统计。可在「规则与偏好」中查看或清空。'),
+            h('div', { className: 'dpa-fields' },
+              field('预测模型', 'select', input('route'), [
+                choice('', '跟随当前会话'),
+                current.route && !choices.some(m => m.route === current.route) ? choice(current.route, '模型不可用，请重选') : null,
+                ...choices.map(m => choice(m.route, m.label)),
+              ]),
+              field('候选数量', 'select', input('count', Number), [1, 2, 3].map(n => choice(n, '最多 ' + n + ' 条'))),
+              field('停笔延迟', 'select', input('delay', Number), [800, 1200, 1800, 2500, 4000].map(n => choice(n, n / 1000 + ' 秒')))),
+            h('div', { className: 'dpa-note' }, '续写及随附改写使用预测模型，单独改写使用会话模型。草稿和启用的上下文将发给对应模型，可能计费。')),
+          page === 1 && h(React.Fragment, null,
+            field('自定义改写规则', 'textarea', { ...input('rules'), rows: 2, maxLength: 600,
+              placeholder: '例如，保留我的口吻，先写目标再写限制。最多 600 字。' }),
+            field('保护术语', 'textarea', { ...input('terms'), rows: 2, placeholder: '每行一个，最多 32 个，每个不超过 64 字。' }),
+            h('div', null, '规则和术语保存在本机并随相关请求发给模型。请勿填写密钥或私人信息。'),
+            h('div', { className: 'dpa-learning dpa-note' },
+              h('div', { className: 'dpa-row' },
+                h('strong', null, learn ? '偏好学习中' : '偏好学习已关闭'),
+                h('span', null, '已采纳 ', profile.accepted, ' 次 / 展示 ', profile.shown, ' 次',
+                  profile.shown ? ' · ' + Math.round(profile.accepted / profile.shown * 100) + '%' : ''),
+                button('清空学习记录', () => { ctrl.clearProfile(); notify('') }, 'dpa-plain', '清空学习记录')),
+              style || '采纳至少 3 次后，根据稳定偏好调整语气、篇幅和标点。')),
+          page === 2 && h(Usage, { stats, budget, error: failed, refresh: () => usage(),
+            change: n => { setBudget(n); notify('') } }))),
+        h('div', { className: 'dpa-row dpa-footer' },
+          h('span', { className: 'dpa-saved', role: 'status' },
+            saveError ? '未能保存，请检查本地存储权限。' : busy ? '正在保存…' : notice ||
+            (failed && page === 2 ? '用量读取失败，请重试。' : '开关即时生效，其余更改请保存。')),
+          button('保存设置', save, 'dpa-apply', '保存设置')))
+    }
+    // A bounded longest common subsequence keeps edits readable on short prompts.
+    // Large changes use a single replacement between the shared prefix and suffix.
+    function diffParts(original, result) {
+      const left = Array.from(original), right = Array.from(result)
+      const parts = []
+      function add(tag, text) {
+        if (!text) return
+        if (parts.at(-1)?.tag === tag) parts.at(-1).text += text
+        else parts.push({ tag, text })
+      }
+      let i = 0, end = 0
+      while (i < left.length && left[i] === right[i]) i++
+      while (end < Math.min(left.length, right.length) - i && left.at(-end - 1) === right.at(-end - 1)) end++
+      add('span', left.slice(0, i).join(''))
+      const a = left.slice(i, left.length - end), b = right.slice(i, right.length - end)
+      if (!a.length || !b.length || a.length * b.length > 200000) {
+        add('del', a.join(''))
+        add('ins', b.join(''))
+      } else {
+        const lcs = Array.from({ length: a.length + 1 }, () => new Uint16Array(b.length + 1))
+        for (let x = a.length - 1; x >= 0; x--) for (let y = b.length - 1; y >= 0; y--) {
+          lcs[x][y] = a[x] === b[y] ? 1 + lcs[x + 1][y + 1] : Math.max(lcs[x + 1][y], lcs[x][y + 1])
+        }
+        let x = 0, y = 0
+        while (x < a.length || y < b.length) {
+          if (a[x] === b[y]) { add('span', a[x++]); y++ }
+          else if (y === b.length || (x < a.length && lcs[x + 1][y] >= lcs[x][y + 1])) add('del', a[x++])
+          else add('ins', b[y++])
+        }
+      }
+      add('span', left.slice(left.length - end).join(''))
+      return parts
+    }
     function Preview({ optimizer: ctrl, inputActions }) {
-      const { status, intent, text, auto, tab, context, inline, saveError } = React.useSyncExternalStore(ctrl.subscribe, ctrl.get)
+      const state = React.useSyncExternalStore(ctrl.subscribe, ctrl.get)
+      const { status, intent, text, original, inline, cached } = state
+      const [diff, compare] = React.useState(true)
       if (status === 'idle' || status === 'ghost' || (status === 'loading' && inline)) return null
       const settings = status === 'setup'
       const ready = status === 'ready'
       const busy = status === 'loading'
+      const toggle = diff ? '仅看结果' : '查看差异'
       return h('section', { className: 'dpa-panel', 'aria-label': '提示词优化',
         onKeyDown: e => { if (e.key === 'Escape') { e.stopPropagation(); ctrl.close() } } },
         h('div', { className: 'dpa-heading' },
-          spark(), h('strong', null, ready ? '改写建议' : '提示词优化'),
-          intent && h('span', { className: 'dpa-intent', title: intent }, '意图 · ', intent),
+          spark(), h('strong', null, ready ? '改写建议' : settings ? '提示词优化设置' : '提示词优化'),
+          intent && h('span', { className: 'dpa-intent', title: intent }, cached ? '已复用 · ' : '意图 · ', intent),
           h('span', { style: { flex: 1 } }),
+          ready && button(toggle, () => compare(!diff), 'dpa-plain', toggle),
           ready && button('保留原文', ctrl.close, 'dpa-plain', '保留原文'),
           ready && button('采用改写', () => ctrl.adopt(inputActions), 'dpa-apply', '采用'),
           busy && button('取消本次优化', ctrl.close, 'dpa-plain', '取消'),
+          ['budget','missing'].includes(status) && button('打开设置', ctrl.settings, 'dpa-plain', '打开设置'),
           !ready && !busy && button('关闭', ctrl.close, 'dpa-close', icon('m6 6 12 12M18 6 6 18'))),
-        h('div', { role: 'status', className: ready ? 'dpa-suggestion' : 'dpa-info', dir: 'auto' },
-          ready ? text : messages[status]),
-        settings && h('div', { className: 'dpa-settings' },
-          option('全局自动预览', auto, ctrl.toggleAuto, '停笔 2.5 秒后自动请求，满 6 字可预览整段改写。'),
-          option('Tab 智能补全', tab, ctrl.toggleTab, '空框按 Tab 预测下一句。开启自动预览后，输入满 2 字可续写。'),
-          option('结合当前会话', context, ctrl.toggleContext, '参考最近最多 6 条对话正文。关闭后仅看草稿，空框不预测。'),
-          saveError && h('div', { role: 'alert' }, '未能保存设置，此项在当前窗口已关闭。请检查本地存储权限。'),
-          h('div', { className: 'dpa-note' }, 'Tab 采纳灰字，Esc 忽略。每次请求都会将相应内容发给当前模型，可能计费。')))
+        settings ? h(Settings, { ctrl, state }) :
+        h('div', { role: 'status', className: ready ? 'dpa-suggestion' + (diff ? ' dpa-diff' : '') : 'dpa-info', dir: 'auto' },
+          !ready ? messages[status] : !diff ? text :
+            diffParts(original, text).map(({ tag, text }, i) => h(tag, { key: i }, text))))
     }
     const css = `
     [data-composer-input][data-dpa-ghost]:not([data-composer-composing]):empty::after,
@@ -441,12 +788,35 @@ window.__ModuleLoader__.load({
     .dpa-panel .dpa-apply{background:var(--dsw-alias-button-info-fill,var(--accent));color:var(--dsw-alias-label-on-color,#fff);padding:0 14px}
     .dpa-panel .dpa-apply:hover{background:var(--dsw-alias-button-info-hover,var(--accent))}
     .dpa-suggestion{white-space:pre-wrap;overflow:auto;max-height:min(24vh,220px);overflow-wrap:anywhere;user-select:text;color:var(--dsw-alias-label-primary,CanvasText);font-size:14px;line-height:1.65}
-    .dpa-settings{padding-top:8px;border-top:1px solid var(--border);font-size:12px}
+    .dpa-pager{display:inline-flex;align-items:center;font-size:11px;font-variant-numeric:tabular-nums}
+    .dpa-tools .dpa-pager button{padding:0;width:18px}
+    .dpa-diff del{background:#ec575321;text-decoration:line-through;text-decoration-color:#e45d52}
+    .dpa-diff ins{background:#18b58022;text-decoration:underline;text-decoration-color:#1da879;text-underline-offset:3px}
+    .dpa-panel{max-height:60vh;overflow-y:auto;overscroll-behavior:contain}
+    .dpa-settings{border-top:1px solid var(--border);font-size:12px;display:flex;flex-direction:column;min-height:0}
+    .dpa-heading,.dpa-settings nav,.dpa-footer{flex:none}
+    .dpa-settings .dpa-scroll{min-height:0;overflow:auto;overscroll-behavior:contain;scroll-padding:4px;padding:2px 3px;margin:-2px -3px}
+    .dpa-settings nav{display:flex;gap:4px;margin:8px 0 12px;flex-wrap:wrap}
+    .dpa-settings nav [aria-pressed=true]{background:color-mix(in srgb,var(--accent) 10%,transparent);color:var(--accent)}
+    .dpa-settings fieldset{border:none;padding:0;margin:0;min-width:0}
     .dpa-settings label{display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;margin-bottom:4px;color:var(--dsw-alias-label-primary,CanvasText)}
     .dpa-option{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 14px;margin-bottom:5px}
-    .dpa-option label{min-width:116px}.dpa-option span{flex:1 1 270px}
-    .dpa-note{border-top:1px solid var(--border);padding-top:6px}
-    .dpa-settings input{appearance:auto;accent-color:var(--accent);margin:0;width:14px;height:14px}
+    .dpa-option label{min-width:116px}.dpa-option span{flex:1 1 260px}
+    .dpa-note,.dpa-footer{border-top:1px solid var(--border);padding-top:7px;margin-top:8px}
+    .dpa-settings input[type=checkbox]{appearance:auto;accent-color:var(--accent);margin:0;width:14px;height:14px}
+    .dpa-settings strong{font-weight:600;color:var(--dsw-alias-label-primary,CanvasText)}
+    .dpa-fields{display:flex;flex-wrap:wrap;gap:0 12px}
+    .dpa-settings .dpa-field{flex:1 1 88px;flex-direction:column;align-items:stretch;gap:3px;min-width:0;margin:6px 0}
+    .dpa-fields .dpa-field:first-child{flex:3 1 180px}
+    .dpa-field :is(select,textarea,input){min-width:0;box-sizing:border-box;width:100%;padding:5px 8px;font:inherit;line-height:18px;color:inherit;border:1px solid var(--border);border-radius:8px;background:var(--dsw-specific-menu,Canvas);outline-offset:1px;outline-color:var(--accent);user-select:text}
+    .dpa-field select{height:32px;cursor:pointer;appearance:auto;text-overflow:ellipsis}
+    .dpa-field textarea{resize:vertical;max-height:120px}
+    .dpa-row{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;justify-content:space-between}
+    .dpa-panel .dpa-plain{color:var(--accent);font-size:12px}
+    .dpa-usage progress{width:100%;accent-color:var(--accent);height:7px}
+    .dpa-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(70px,1fr));gap:6px;margin:8px 0}
+    .dpa-metrics div{padding:6px 10px;background:color-mix(in srgb,var(--accent) 5%,transparent);border-radius:9px}
+    .dpa-metrics strong{display:block;font-size:16px;line-height:24px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
     @container (max-width:560px){.dpa-tools .dpa-start span{display:none}}
     @media(max-width:520px){.dpa-heading{flex-wrap:wrap}.dpa-intent{order:2;flex-basis:100%;margin:0}.dpa-panel{padding:8px 10px}}
     `
