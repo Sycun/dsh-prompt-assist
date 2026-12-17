@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { createMemory } from './memory.js'
 import { systemFor, modelInput, checkResult, partialSuffix } from './policy.js'
@@ -48,7 +48,7 @@ function createCache() {
   }
 }
 
-async function generate(llm, { provider, model }, input, maxTokens, signal, receipt, delta) {
+async function generate(llm, { provider, model, scope }, input, maxTokens, signal, receipt, delta) {
   const { draft, mode = 'rewrite', history = [] } = input
   signal.throwIfAborted()
   const call = await llm.prepareCall({ provider, model, maxTokens }, signal,
@@ -61,7 +61,15 @@ async function generate(llm, { provider, model }, input, maxTokens, signal, rece
     content: [{ type: 'text', text: JSON.stringify(input) }],
     source: { kind: 'dsh-prompt-assist' },
   })
-  const stream = call.stream({ ...call.config, system: systemFor(input), messages: [message], signal })
+  // Pi maps sessionId to the required x-opencode-session header. Derive it
+  // from the editor's random scope, never from a DSH session or draft.
+  const options = { ...call.config, system: systemFor(input), messages: [message], signal }
+  if (provider === 'opencode-go') {
+    options.sessionId = scope
+      ? createHash('sha256').update('dsh-prompt-assist:' + scope).digest('hex').slice(0, 32)
+      : randomUUID()
+  }
+  const stream = call.stream(options)
   receipt.started = true
   const assembler = new BlockAssembler()
   const kinds = new Map()

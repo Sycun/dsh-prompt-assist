@@ -253,6 +253,50 @@ const textDelta = text => ({ type: 'text-delta', index: 1, text })
 const events = async response => (await response.text()).trim().split('\n').map(line => JSON.parse(line))
 const snapshot = async (fixture, body) => (await (await fixture.stats(body)).json()).stats
 
+const go = { provider: 'opencode-go', model: 'deepseek-v4.1-flash' }
+
+test('OpenCode Go 改写、续写和空框联想共用输入框的路由标识，不向模型传入会话标识', async () => {
+  const f = fixture(function* (call) {
+    if (!call.sessionId) {
+      yield { type: 'finish', reason: { kind: 'error',
+        failure: { code: 'INVALID_REQUEST', status: 400, message: 'MissingSessionID' } } }
+      return
+    }
+    yield* (JSON.parse(call.messages[0].content[0].text).mode ? predicted : ok)
+  })
+  const base = { ...go, scope, sessionId: 'private-session' }
+  const next = { ...base, draft: '', mode: 'next', history }
+  assert.equal((await (await f.post(next)).json()).suffix, suffix)
+  assert.equal((await (await f.post({ ...base, draft })).json()).status, 'ready')
+  await events(await f.post({ ...request, ...base }))
+  await events(await f.post({ ...request, ...base, mode: 'both' }))
+  await f.post({ ...next, scope: 'cd'.repeat(16) })
+  assert.equal(f.calls.length, 5)
+  const id = f.calls[0].sessionId
+  assert.ok(typeof id === 'string' && id.length > 0)
+  assert.ok(!id.includes(scope) && !id.includes(base.sessionId))
+  for (const call of f.calls.slice(0, 4)) {
+    assert.equal(call.sessionId, id)
+    const text = JSON.stringify([call.system, call.messages])
+    for (const hidden of [id, scope, base.sessionId]) assert.ok(!text.includes(hidden))
+  }
+  assert.ok(f.calls[4].sessionId)
+  assert.notEqual(f.calls[4].sessionId, id)
+  await f.dispose()
+})
+
+test('OpenCode Go 旧客户端无 scope 时逐次隔离，其他供应商仍不带会话标识', async () => {
+  const f = fixture(ok)
+  const legacy = { ...go, model: 'deepseek-v4-pro', draft }
+  await f.post(legacy)
+  await f.post(legacy)
+  await f.post({ ...legacy, provider: 'deepseek', scope })
+  assert.ok(f.calls[0].sessionId && f.calls[1].sessionId)
+  assert.notEqual(f.calls[0].sessionId, f.calls[1].sessionId)
+  assert.equal(f.calls[2].sessionId, undefined)
+  await f.dispose()
+})
+
 test('真实增量在模型完成前可读，不传递思考，终态含完整候选和准确用量', async () => {
   const gate = Promise.withResolvers()
   let finished = false

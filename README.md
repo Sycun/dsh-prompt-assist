@@ -2,7 +2,7 @@
 
 在 DeepSeek Harness 里点 **优化**，让 AI 按你的任务优化整段提示词。简单问题可以只写一句，复杂任务可以分段，已有格式要求优先。输入框也能自动预览下一句或半句续写。看到灰字后，按一次 **Tab** 填入草稿，按 **Esc** 忽略。发送由你决定。
 
-**源码 0.7.2** · [安装说明](#安装) · [可选记忆](#可选记忆) · [数据与费用](#数据与费用) · [已发布的安装包](https://github.com/Sycun/dsh-prompt-assist/releases)
+**源码 0.7.3** · [安装说明](#安装) · [可选记忆](#可选记忆) · [数据与费用](#数据与费用) · [已发布的安装包](https://github.com/Sycun/dsh-prompt-assist/releases)
 
 ![输入半句后，按 Tab 只追加灰字](assets/inline.png)
 
@@ -86,6 +86,7 @@
 
 插件通过 DSH 的 Connection 和 LLM 服务向对应模型提交编辑指令、草稿和已启用的上下文摘录、记忆摘要。改写请求会附上填写的规则，所有相关请求会附上词表及已生效的偏好标签。请先确认你愿意把这些内容交给所选模型。取消已发起的请求仍可能计费。
 
+- 使用 OpenCode Go 时，插件从当前输入框的随机标识生成独立的路由标识，交给 DSH 适配器通过 [`x-opencode-session` 请求头](https://opencode.ai/docs/console/harnesses/#sessions) 发送。同一输入框的优化和联想共用这个标识。它不包含 DSH 会话 ID、草稿或对话内容。
 - 上下文来自当前会话已加载的最近 60 个节点，最多选 20 条可用正文参与本地排序。最终只发送最多 6 条用户或助手正文，每条最多 1000 个 UTF-16 代码单元，合计最多 5000 个。跳过工具调用、工具结果和推理内容。不会扫描其他会话或工作区文件。
 - 对相同会话输入框、模型、草稿、上下文和请求选项，成功结果可在宿主内存中复用 60 秒，最多 64 条，命中不再调用模型。切换会话不会复用其他会话的结果。
 - 客户端本地存储保留开关、选项、你填写的规则和术语，以及可选的学习计数。宿主持久保存当天用量计数和预算。插件不会将草稿、摘录或结果写入自己的持久存储。DSH 自身、已启用的中间件和服务商仍按各自配置处理数据。常见敏感信息过滤无法覆盖所有情况。
@@ -100,20 +101,20 @@
 
 ## 安装
 
-适用于 DeepSeek Harness 0.3.0-rc.2 的桌面版和 Web 界面。插件使用宿主已配置的模型，无需单独配置 API Key。其他版本尚未验证。
+适用于 DeepSeek Harness 0.3.0-rc.2 起的 0.3.x 桌面版和 Web 界面。插件使用宿主已配置的模型，无需单独配置 API Key。OpenCode Go 的 DeepSeek V4.1 Flash 已在 0.3.0-rc.3 桌面版自带的模型适配器上验证。
 
-1. 在 0.7.2 源码目录中运行 `npm pack --ignore-scripts`，把生成的 `dsh-prompt-assist-0.7.2.tgz` 保存在固定位置，无需解压。也可以从 [Releases](https://github.com/Sycun/dsh-prompt-assist/releases) 下载已发布版本，按实际文件名替换下方命令中的包名。0.4.0 及更早的版本需要手动触发空框预测。
+1. 在 0.7.3 源码目录中运行 `npm pack --ignore-scripts`，把生成的 `dsh-prompt-assist-0.7.3.tgz` 保存在固定位置，无需解压。也可以从 [Releases](https://github.com/Sycun/dsh-prompt-assist/releases) 下载已发布版本，按实际文件名替换下方命令中的包名。0.4.0 及更早的版本需要手动触发空框预测。
 2. 首次使用 DSH 桌面版时，先打开一次应用，让它初始化桌面配置。安装或升级前请完全退出 DSH，再在安装包所在目录运行以下命令。升级同名插件会保留原有开关。
 
     ```sh
-    dsh plugin --profile desktop add ./dsh-prompt-assist-0.7.2.tgz
+    dsh plugin --profile desktop add ./dsh-prompt-assist-0.7.3.tgz
     ```
 
 3. 重新打开 DSH，选择可用的模型。在可编辑会话的输入框底部找到 **✧ 优化** 或 **✧ 自动**。
 
 macOS 用户若终端找不到 dsh，可用应用内的 CLI。
 
-    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add ./dsh-prompt-assist-0.7.2.tgz
+    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add ./dsh-prompt-assist-0.7.3.tgz
 
 **Web 版** 将 desktop 改为 web，之后启动相应 Web 实例。通常只需安装到实际使用的配置。
 
