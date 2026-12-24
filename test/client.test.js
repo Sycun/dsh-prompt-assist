@@ -912,17 +912,16 @@ test('仅继承旧包的三个开关，新包设置优先，不迁移学习记�
   assert.equal(b.ctrl.get().tab, true)
 })
 
-test('自选预测模型只用于单独预测和续写，手动和停笔优化都使用当前会话', async () => {
-  const ui = composer('', [])
+const optionsKey = 'dsh-prompt-assist.options.v1'
+const savedOptions = { count: 2, delay: 1200, rules: '保留产品名称，省去重复表述。', terms: ['云雀计划', '青松团队'] }
+const legacyOptions = (provider, model) => JSON.stringify({ ...savedOptions, route: JSON.stringify([provider, model]) })
+
+test('旧版指定的模型仍可用或已下架时，续写、手动联想和整段优化都只走当前会话', async () => {
+  const ui = composer('', [], new Map([[optionsKey, legacyOptions('custom', 'quick')]]))
   const groups = [{ id: 'custom', name: '自选', models: [{ id: 'quick', name: '快速模型' }] }]
   ui.directory.update({ groups })
-  const options = {
-    route: JSON.stringify(['custom', 'quick']), count: 2, delay: 1200,
-    rules: '保留产品名称，省去重复表述。', terms: ['云雀计划', '青松团队'],
-  }
-  assert.ok(ui.ctrl.saveOptions(options))
+  const options = savedOptions
   assert.equal(ui.ctrl.saveOptions({ ...options, count: 4 }), false)
-  assert.equal(ui.ctrl.saveOptions({ ...options, route: 'missing' }), false)
   ui.ctrl.toggleAuto()
   ui.state.update({ draft: '请把', draftRev: 13 })
   ui.app.tick(2500)
@@ -930,12 +929,12 @@ test('自选预测模型只用于单独预测和续写，手动和停笔优化�
   ui.app.tick(1200)
   const { scope } = ui.requests[0].payload
   assert.match(scope, /^[a-f0-9]{32}$/)
-  const inline = { scope, count: 2, provider: 'custom', model: 'quick', terms: options.terms, stream: true }
+  const inline = { scope, count: 2, provider: 'p', model: 'm', terms: options.terms, stream: true }
   assert.deepEqual(ui.requests[0].payload, { ...inline, draft: '请把', mode: 'complete' })
   ui.ctrl.close()
   ui.state.update({ draft: '请把这段会议记录', draftRev: 14 })
   ui.app.tick(1200)
-  assert.deepEqual(ui.requests[1].payload, { ...inline, provider: 'p', model: 'm',
+  assert.deepEqual(ui.requests[1].payload, { ...inline,
     draft: '请把这段会议记录', mode: 'both', rules: options.rules })
   const manual = ui.ctrl.run()
   assert.deepEqual(ui.requests[2].payload, { scope, draft: '请把这段会议记录',
@@ -954,10 +953,89 @@ test('自选预测模型只用于单独预测和续写，手动和停笔优化�
   ui.ctrl.close()
   ui.directory.update({ groups: [] })
   assert.ok(ui.press())
-  assert.equal(ui.ctrl.get().status, 'missing')
-  assert.equal(ui.requests.length, 5)
+  assert.equal(ui.requests.length, 6)
+  assert.deepEqual(ui.requests[5].payload, ui.requests[4].payload)
   const reopened = desktop(ui.app.storage).mount()
   assert.deepEqual(structuredClone(reopened.ctrl.get().options), options)
+})
+
+test('读取和跨窗口同步旧偏好只保留候选数、延迟、规则和术语，保存不再写入指定模型', () => {
+  const prefs = new Map([[optionsKey, legacyOptions('previous', 'obsolete')]])
+  const ui = composer('', [], prefs)
+  assert.deepEqual(structuredClone(ui.ctrl.get().options), savedOptions)
+  const updated = { ...savedOptions, count: 1, route: ['bad'] }
+  prefs.set(optionsKey, JSON.stringify(updated))
+  ui.app.sync(optionsKey)
+  assert.deepEqual(structuredClone(ui.ctrl.get().options), { ...savedOptions, count: 1 })
+  assert.ok(ui.ctrl.saveOptions({ ...updated, delay: 4000 }))
+  assert.deepEqual(JSON.parse(prefs.get(optionsKey)), { ...savedOptions, count: 1, delay: 4000 })
+})
+
+test('回答后联想、空框 Tab 和短句续写在同名模型跨渠道切换时都跟随会话', async () => {
+  const model = 'shared'
+  const prefs = new Map([[optionsKey, legacyOptions('deepseek-official', model)], ['dsh-prompt-assist.autoPreview.v1', 'true']])
+  const ui = composer('', [], prefs)
+  const providers = ['deepseek-account', 'deepseek-official', 'opencode', 'opencode-go', 'local']
+  const groups = providers.map(id => ({ id, models: [{ id: model }] }))
+  let rev = 12
+  for (const provider of providers) {
+    ui.directory.update({ groups, current: { provider, model } })
+    ui.state.update({ draft: '', draftRev: ++rev })
+    ui.ctrl.setNodes([user('记录')], true)
+    ui.ctrl.setNodes([user('记录'), assistant('记录已整理' + rev)], false)
+    ui.app.tick(400)
+    const auto = ui.requests.at(-1)
+    assert.equal(auto.payload.mode, 'next')
+    assert.equal(auto.payload.stream, false)
+    auto.reply({ status: 'keep', suffix: '请列出待办。' })
+    await flush()
+    assert.equal(ghostText(ui), '请列出待办。')
+    ui.ctrl.close()
+    assert.ok(ui.press())
+    const manual = ui.requests.at(-1)
+    assert.equal(manual.payload.mode, 'next')
+    assert.equal(manual.payload.stream, true)
+    ui.state.update({ draft: '继续', draftRev: ++rev })
+    ui.app.tick(savedOptions.delay)
+    const short = ui.requests.at(-1)
+    assert.equal(short.payload.mode, 'complete')
+    for (const { payload } of [auto, manual, short]) {
+      assert.equal(payload.provider, provider)
+      assert.equal(payload.model, model)
+      assert.equal(payload.scope, auto.payload.scope)
+    }
+  }
+  assert.equal(ui.requests.length, 3 * providers.length)
+})
+
+test('同一模型换密钥后清除灰字和旧续写，忽略迟到响应并用新标识联想', async () => {
+  const ui = autoComposer()
+  ui.app.tick(400)
+  ui.requests[0].reply({ status: 'keep', suffix: '旧账号的建议' })
+  await flush()
+  assert.equal(ghostText(ui), '旧账号的建议')
+  ui.directory.update({ status: 'loading', routable: null })
+  assert.equal(ghostText(ui), null)
+  assert.equal(ui.press(), false)
+  ui.directory.update({ status: 'ready', routable: true })
+  assert.ok(ui.press())
+  assert.notEqual(ui.requests[0].payload.scope, ui.requests[1].payload.scope)
+  ui.state.update({ draft: '继续', draftRev: 13 })
+  ui.app.tick()
+  const old = ui.requests.at(-1)
+  assert.equal(old.payload.mode, 'complete')
+  ui.directory.update({ status: 'loading', routable: null })
+  assert.ok(old.signal.aborted)
+  ui.directory.update({ status: 'ready', routable: true })
+  ui.state.update({ draft: '继续', draftRev: 14 })
+  ui.app.tick()
+  const fresh = ui.requests.at(-1)
+  assert.notEqual(fresh.payload.scope, old.payload.scope)
+  fresh.reply({ status: 'keep', suffix: '新续写' })
+  await flush()
+  old.reply({ status: 'keep', suffix: '旧续写' })
+  await flush()
+  assert.equal(ghostText(ui), '新续写')
 })
 
 test('同名模型切换官方账号、API、OpenCode 和本地，自动及手动优化只用本会话选择', async () => {
@@ -966,7 +1044,6 @@ test('同名模型切换官方账号、API、OpenCode 和本地，自动及手�
   const providers = ['deepseek-account', 'deepseek-official', 'opencode', 'opencode-go', 'local-profile']
   const groups = providers.map(id => ({ id, models: [{ id: model }] }))
   ui.directory.update({ groups })
-  assert.ok(ui.ctrl.saveOptions({ ...ui.ctrl.get().options, route: JSON.stringify(['deepseek-official', model]) }))
   const other = ui.app.mount('other', '请整理会议记录')
   let rev = 12
   for (const provider of providers) {
@@ -1024,10 +1101,9 @@ test('更换密钥刷新目录时丢弃旧建议，同模型同草稿也不复�
 })
 
 test('选择失败或切换中时，不用旧目录中的固定预测模型发送草稿或上下文', async () => {
-  const ui = autoComposer([])
+  const ui = composer('', [], new Map([[optionsKey, legacyOptions('fixed', 'old')]]))
   const groups = [{ id: 'fixed', models: [{ id: 'old' }] }]
   ui.directory.update({ groups })
-  assert.ok(ui.ctrl.saveOptions({ ...ui.ctrl.get().options, route: JSON.stringify(['fixed', 'old']) }))
   for (const status of ['loading', 'selecting', 'error']) {
     ui.directory.update({ status, pending: status === 'selecting' ? { provider: 'local', model: 'new' } : null })
     const call = ui.ctrl.run(false, [{ role: 'user', text: '测试' }])

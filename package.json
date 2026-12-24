@@ -1,6 +1,6 @@
 {
   "name": "dsh-prompt-assist",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "description": "由 AI 根据任务和上下文优化提示词，支持自然段、短句和自定义结构。自动预览下一句或半句续写，按 Tab 采纳灰字。",
   "type": "module",
   "main": "./index.js",

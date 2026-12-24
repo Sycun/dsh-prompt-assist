@@ -8,7 +8,6 @@ window.__ModuleLoader__.load({
     const messages = {
       budget: '今日 Token 预算不足，本次未调用模型。可在设置的「用量与预算」中调整。',
       storage: '暂时无法记录用量，本次已暂停。请检查本地存储后重试。',
-      missing: '选定的预测模型不可用。请在设置里更换，或选「跟随当前会话」。',
       uncertain: '暂时无法判断下一步。可以先写几个字，再试试续写。',
       loading: '正在优化提示词…',
       keep: '已保留原文。如需进一步优化，可补充任务对象或目标。',
@@ -18,7 +17,7 @@ window.__ModuleLoader__.load({
       locked: '输入框暂时不可编辑，原文已保留。',
       model: '模型调用失败。请检查当前模型和账号状态，或稍后重试。',
       credential: '当前渠道缺少可用凭据。请在 DSH 的模型设置中检查账号或密钥。未改用其他渠道。',
-      switching: '正在更新模型或账号，请等切换完成后再优化。',
+      switching: '正在更新模型或账号，请等切换完成后再试。',
       unavailable: '请先在输入框选择可用的模型。',
       timeout: '优化超时，已保留原文。',
       invalid: '模型返回的格式不符合要求，已保留原文。',
@@ -93,7 +92,7 @@ window.__ModuleLoader__.load({
     }
     const usageUrl = new URL('/api/dsh-prompt-assist/usage', document.baseURI).href
     const sendRequest = (uri, opts) => (globalThis.__DSH_TRANSPORT__?.fetch ?? globalThis.fetch.bind(globalThis))(uri, opts)
-    const optionsDefault = { route: '', count: 3, delay: 2500, rules: '', terms: [] }
+    const optionsDefault = { count: 3, delay: 2500, rules: '', terms: [] }
 
     // Sample recent human requirements ahead of short assistant fragments.
     // Use lexical overlap only for ranking. Never send the ranking or skipped nodes.
@@ -127,19 +126,10 @@ window.__ModuleLoader__.load({
       return selected.sort((a, b) => b.i - a.i).map(({ role, text }) => ({ role, text }))
     }
 
-    function modelLabel(group, model) {
-      return (model.name || model.id) + ' · ' + (group.name || group.id)
-    }
-    function modelChoices({ groups }) {
-      return (groups ?? []).flatMap(g => g.models.map(m => ({
-        route: JSON.stringify([g.id, m.id]), provider: g.id, model: m.id,
-        label: modelLabel(g, m),
-      })))
-    }
     function selectedLabel({ groups }, { provider, model }) {
       const group = groups?.find(g => g.id === provider)
       const entry = group?.models.find(m => m.id === model)
-      return entry ? modelLabel(group, entry) : model + ' · ' + provider
+      return (entry?.name || model) + ' · ' + (group?.name || provider)
     }
 
     const counters = ['shown', 'accepted', 'polite', 'short', 'full', 'tab', 'revised']
@@ -174,13 +164,14 @@ window.__ModuleLoader__.load({
       }
       return items.sort((a, b) => score(b) - score(a))
     }
-    function validOptions(o) {
-      if (!o || typeof o.route !== 'string' || o.route.length > 3200 ||
-          ![1, 2, 3].includes(o.count) || ![800, 1200, 1800, 2500, 4000].includes(o.delay) ||
-          typeof o.rules !== 'string' || o.rules.length > 600 ||
-          !Array.isArray(o.terms) || o.terms.length > 32 ||
-          o.terms.some(t => typeof t !== 'string' || !t.trim() || t.length > 64 || /[\r\n]/.test(t))) return false
-      return true
+    function parseOptions(value) {
+      // Keep existing preferences, but never restore a legacy prediction route.
+      const { count, delay, rules, terms } = value ?? {}
+      if (![1, 2, 3].includes(count) || ![800, 1200, 1800, 2500, 4000].includes(delay) ||
+          typeof rules !== 'string' || rules.length > 600 ||
+          !Array.isArray(terms) || terms.length > 32 ||
+          terms.some(t => typeof t !== 'string' || !t.trim() || t.length > 64 || /[\r\n]/.test(t))) return null
+      return { count, delay, rules, terms }
     }
 
     function createPreference(ctx) {
@@ -197,10 +188,7 @@ window.__ModuleLoader__.load({
             raw = window.localStorage.getItem('dsh-prompt-optimizer.' + keys[name])
           }
           if (name === 'memory') return permissions(JSON.parse(raw || 'null'))
-          if (name === 'options') {
-            const parsed = JSON.parse(raw || 'null')
-            return validOptions(parsed) ? parsed : optionsDefault
-          }
+          if (name === 'options') return parseOptions(JSON.parse(raw || 'null')) ?? optionsDefault
           if (name === 'profile') return counts(JSON.parse(raw || '{}'))
           return raw === null ? name === 'tab' || name === 'context' : raw === 'true'
         } catch { return name === 'memory' ? noMemory : name === 'profile' ? counts() : name === 'options' ? optionsDefault : false }
@@ -222,7 +210,10 @@ window.__ModuleLoader__.load({
         return () => window.removeEventListener('storage', onStorage)
       })
       function set(name, v) {
-        if (name === 'options' && !validOptions(v)) return false
+        if (name === 'options') {
+          v = parseOptions(v)
+          if (!v) return false
+        }
         try { window.localStorage.setItem(key(name), JSON.stringify(v)) }
         catch {
           update({ ...(name === 'memory' ? { memory: noMemory } : typeof v === 'boolean' ? { [name]: false } : {}), saveError: true })
@@ -508,20 +499,17 @@ window.__ModuleLoader__.load({
         const { options, learn, profile } = snapshot
         const short = input.draft.trim().length < 6
         const mode = next ? 'next' : inline ? (short ? 'complete' : 'both') : 'rewrite'
-        // "both" can rewrite the entire draft. Only standalone predictions
-        // may opt into a separate model, and never during a session switch.
+        // Every mode uses the owning session's current selection at dispatch.
         const selection = directory.getSnapshot()
-        const current = routeFor(selection)
-        const fixed = (mode === 'next' || mode === 'complete') && options.route
-        const route = current && fixed ? modelChoices(selection).find(o => o.route === fixed) : current
+        const route = routeFor(selection)
         const reason = blocked(shell, input, next) ||
-          (!route && (switching(selection) ? 'switching' : current ? 'missing' : 'unavailable'))
+          (!route && (switching(selection) ? 'switching' : 'unavailable'))
         if (reason) {
-          if (!automatic || reason === 'missing') { cancel(); show(reason) }
+          if (!automatic) { cancel(); show(reason) }
           return
         }
         if (automatic && !inline && short) return
-        const routeLabel = route.label ?? selectedLabel(selection, route)
+        const routeLabel = selectedLabel(selection, route)
         const history = nextHistory ?? (snapshot.context ? historyFor(nodes, registry, input.draft) : [])
         const body = { provider: route.provider, model: route.model, draft: input.draft, scope }
         // Every automatic empty-box suggestion must be adoptable as soon as
@@ -711,11 +699,8 @@ window.__ModuleLoader__.load({
         cancel()
         show('setup')
       }
-      function saveOptions(options) {
-        if (options.route && !modelChoices(directory.getSnapshot()).some(m => m.route === options.route)) return false
-        return preference.set('options', options)
-      }
-      return { get, subscribe, run, close, settings, cycle, toggleDiff, saveOptions, directory, sessionId,
+      return { get, subscribe, run, close, settings, cycle, toggleDiff, directory, sessionId,
+        saveOptions: options => preference.set('options', options),
         saveMemory: grants => preference.set('memory', permissions(grants)), toggleLearn: () => toggle('learn'),
         clearProfile: () => preference.set('profile', counts()), toggleAuto: () => toggle('auto'),
         toggleTab: () => toggle('tab'), toggleContext: () => toggle('context'), adopt, bind, setNodes }
@@ -742,7 +727,7 @@ window.__ModuleLoader__.load({
         arrow(1, '下一个候选', 'm9 6 6 6-6 6'))
     }
     function Toolbar({ optimizer: ctrl, inputActions, useConversation, useSession }) {
-      const { status, auto, context, suffix, next, inline, index, candidates, partial, cached, reference } =
+      const { status, auto, context, suffix, next, inline, index, candidates, partial, cached, reference, routeLabel } =
         React.useSyncExternalStore(ctrl.subscribe, ctrl.get)
       const mount = React.useRef(null)
       const nodes = useConversation(s => context ? s.views.get('chat')?.legacy?.nodes : undefined)
@@ -762,7 +747,8 @@ window.__ModuleLoader__.load({
       return h('span', { className: 'dpa-tools', ref: mount, 'data-on': auto || busy || !!suffix || status === 'ready' },
         suffix && candidates.length > 1 && h(Pager, { ctrl, index, total: candidates.length }),
         suffix ? h('button', { type: 'button', className: 'dpa-accept',
-          title: (reference ? reference + ' · ' : '') + (cached ? '已复用建议 · ' : '') + 'Tab 采纳灰字，Esc 忽略', 'aria-label': '采纳续写',
+          title: [routeLabel, reference, cached && '已复用建议', 'Tab 采纳灰字，Esc 忽略'].filter(Boolean).join(' · '),
+          'aria-label': '采纳续写',
           onMouseDown: e => e.preventDefault(), onClick: () => ctrl.adopt(inputActions, true) },
           h('kbd', null, 'Tab'), '采纳') :
         button(busy ? '取消优化' : '优化提示词', busy ? ctrl.close : ctrl.run, 'dpa-start',
@@ -929,7 +915,7 @@ window.__ModuleLoader__.load({
       const pending = React.useRef(null)
       const directory = ctrl.directory
       const selection = React.useSyncExternalStore(fn => directory.subscribe(fn), () => directory.getSnapshot())
-      const choices = modelChoices(selection)
+      const route = routeFor(selection)
       const current = { ...options, terms: options.terms.join('\n'), ...edits }
       const input = (name, convert = String) => ({
         value: current[name],
@@ -958,10 +944,10 @@ window.__ModuleLoader__.load({
         if (busy) return
         const terms = [...new Set(current.terms.split(/\r?\n/).map(t => t.trim()).filter(Boolean))]
         const updated = { ...current, rules: current.rules.trim(), terms }
-        if (!validOptions(updated)) return notify('请检查规则和术语的长度及数量。')
+        if (!parseOptions(updated)) return notify('请检查规则和术语的长度及数量。')
         if (budget !== null && (!/^\d+$/.test(budget) || Number(budget) > 100000000))
           return notify('预算需为 0 至 100000000 的整数。')
-        if (Object.keys(edits).length && !ctrl.saveOptions(updated)) return notify('请检查可用模型及本地存储。')
+        if (Object.keys(edits).length && !ctrl.saveOptions(updated)) return notify('请检查本地存储。')
         edit({})
         if (budget !== null) {
           setBusy(true)
@@ -984,14 +970,12 @@ window.__ModuleLoader__.load({
             option('结合当前会话', context, ctrl.toggleContext, '优先参考最近的用户要求，最多 6 条正文。关闭后暂停引用记忆和空框预测。'),
             option('学习输入偏好', learn, ctrl.toggleLearn, '只记录采纳统计。可在「规则与偏好」中查看或清空。'),
             h('div', { className: 'dpa-fields' },
-              field('预测模型', 'select', input('route'), [
-                choice('', '跟随当前会话'),
-                current.route && !choices.some(m => m.route === current.route) ? choice(current.route, '模型不可用，请重选') : null,
-                ...choices.map(m => choice(m.route, m.label)),
-              ]),
               field('候选数量', 'select', input('count', Number), [1, 2, 3].map(n => choice(n, '最多 ' + n + ' 条'))),
               field('停笔延迟', 'select', input('delay', Number), [800, 1200, 1800, 2500, 4000].map(n => choice(n, n / 1000 + ' 秒')))),
-            h('div', { className: 'dpa-note' }, '手动和自动优化都跟随当前会话。预测模型只用于空框联想和不足 6 字的单独续写。草稿和启用的上下文会发给对应模型，空框预测也可能计费。')),
+            h('div', { className: 'dpa-note' },
+              h('strong', { className: 'dpa-reference' }, route ? '当前会话 · ' + selectedLabel(selection, route)
+                : switching(selection) ? messages.switching : messages.unavailable),
+              h('div', null, '优化、空框联想和续写都使用当前会话的模型和账号。草稿和启用的上下文会发给该模型，空框联想也可能计费。'))),
           page === 1 && h(React.Fragment, null,
             field('自定义优化规则', 'textarea', { ...input('rules'), rows: 2, maxLength: 600,
               placeholder: '例如，日常提问保留我的语气，写工作总结时用正式、简练的自然段。最多 600 字。' }),
@@ -1072,7 +1056,7 @@ window.__ModuleLoader__.load({
             button('保留原文', ctrl.close, 'dpa-plain', '保留原文'),
             button('采用优化结果', () => ctrl.adopt(inputActions), 'dpa-apply', '采用')),
           busy && button('取消本次优化', ctrl.close, 'dpa-plain', '取消'),
-          ['budget','missing'].includes(status) && button('打开设置', ctrl.settings, 'dpa-plain', '打开设置'),
+          status === 'budget' && button('打开设置', ctrl.settings, 'dpa-plain', '打开设置'),
           !ready && !busy && button('关闭', ctrl.close, 'dpa-close', icon('m6 6 12 12M18 6 6 18'))),
         (state.routeLabel || state.reference) && h('span', { className: 'dpa-reference' },
           [state.routeLabel, state.reference].filter(Boolean).join(' · ')),
@@ -1124,7 +1108,6 @@ window.__ModuleLoader__.load({
     .dpa-settings strong{font-weight:600;color:var(--dsw-alias-label-primary,CanvasText)}
     .dpa-fields{display:flex;flex-wrap:wrap;gap:0 12px}
     .dpa-settings .dpa-field{flex:1 1 88px;flex-direction:column;align-items:stretch;gap:3px;min-width:0;margin:6px 0}
-    .dpa-fields .dpa-field:first-child{flex:3 1 180px}
     .dpa-field :is(select,textarea,input){min-width:0;box-sizing:border-box;width:100%;padding:5px 8px;font:inherit;line-height:18px;color:inherit;border:1px solid var(--border);border-radius:8px;background:var(--dsw-specific-menu,Canvas);outline-offset:1px;outline-color:var(--accent);user-select:text}
     .dpa-field select{height:32px;cursor:pointer;appearance:auto;text-overflow:ellipsis}
     .dpa-field textarea{resize:vertical;max-height:120px}
