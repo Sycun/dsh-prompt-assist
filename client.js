@@ -17,6 +17,8 @@ window.__ModuleLoader__.load({
       rich: '含附件、引用或命令的草稿不参与优化，以免丢失内容。',
       locked: '输入框暂时不可编辑，原文已保留。',
       model: '模型调用失败。请检查当前模型和账号状态，或稍后重试。',
+      credential: '当前渠道缺少可用凭据。请在 DSH 的模型设置中检查账号或密钥。未改用其他渠道。',
+      switching: '正在更新模型或账号，请等切换完成后再优化。',
       unavailable: '请先在输入框选择可用的模型。',
       timeout: '优化超时，已保留原文。',
       invalid: '模型返回的格式不符合要求，已保留原文。',
@@ -25,10 +27,18 @@ window.__ModuleLoader__.load({
       offline: '无法连接提示词优化服务，请检查插件是否启用。',
     }
 
-    function routeFor(directory) {
-      const { current, routable, pending } = directory.getSnapshot()
-      if (!routable || pending || !current?.model || !current.provider) return null
+    function switching({ pending, status }) {
+      return !!pending || status === 'selecting' || status === 'loading'
+    }
+    function routeFor({ current, routable, pending, status }) {
+      // A failed selection can leave the previous model marked routable.
+      if (!routable || pending || (status && status !== 'ready') || !current?.model || !current.provider) return null
       return { provider: current.provider, model: current.model }
+    }
+
+    function newScope() {
+      return globalThis.crypto?.randomUUID?.().replaceAll('-', '') ??
+        Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('')
     }
 
     function blocked(shell, input, allowEmpty = false) {
@@ -117,11 +127,19 @@ window.__ModuleLoader__.load({
       return selected.sort((a, b) => b.i - a.i).map(({ role, text }) => ({ role, text }))
     }
 
-    function modelChoices(directory) {
-      return (directory.getSnapshot().groups ?? []).flatMap(g => g.models.map(m => ({
+    function modelLabel(group, model) {
+      return (model.name || model.id) + ' · ' + (group.name || group.id)
+    }
+    function modelChoices({ groups }) {
+      return (groups ?? []).flatMap(g => g.models.map(m => ({
         route: JSON.stringify([g.id, m.id]), provider: g.id, model: m.id,
-        label: (m.name || m.id) + ' · ' + (g.name || g.id),
+        label: modelLabel(g, m),
       })))
+    }
+    function selectedLabel({ groups }, { provider, model }) {
+      const group = groups?.find(g => g.id === provider)
+      const entry = group?.models.find(m => m.id === model)
+      return entry ? modelLabel(group, entry) : model + ' · ' + provider
     }
 
     const counters = ['shown', 'accepted', 'polite', 'short', 'full', 'tab', 'revised']
@@ -273,8 +291,7 @@ window.__ModuleLoader__.load({
     }
 
     function createController(shell, directory, preference, registry, sessionId) {
-      const scope = globalThis.crypto?.randomUUID?.().replaceAll('-', '') ??
-        Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('')
+      let scope
       let snapshot = { status: 'idle', ...preference.get() }
       const listeners = new Set()
       let detach, timer, active, lastInput, lastRoute, editor, actions
@@ -412,15 +429,22 @@ window.__ModuleLoader__.load({
       }
       function sync() {
         const input = shell.state.getSnapshot()
-        const route = routeFor(directory)
+        const selection = directory.getSnapshot()
+        const route = routeFor(selection)
         const changed = input.draftRev !== lastInput.draftRev || input.draft !== lastInput.draft
         const sameRoute = route?.provider === lastRoute?.provider && route?.model === lastRoute?.model
+        // DSH invalidates the directory while reloading credentials, even
+        // when the provider and model will have the exact same names.
+        if (route && !sameRoute) scope = newScope()
         const reset = changed || !sameRoute || input.phase !== lastInput.phase
           || input.attachmentIds.length !== lastInput.attachmentIds.length
           || input.occurrences.length !== lastInput.occurrences.length
         lastInput = input
         lastRoute = route
-        if (!reset) return
+        if (!reset) {
+          if (snapshot.status === 'switching' && !switching(selection)) show('unavailable')
+          return
+        }
         close()
         if (!input.draft) scheduleNext()
         else if (changed && sameRoute) schedule()
@@ -431,8 +455,9 @@ window.__ModuleLoader__.load({
       }
       function subscribe(notify) {
         if (!listeners.size) {
+          scope = newScope()
           lastInput = shell.state.getSnapshot()
-          lastRoute = routeFor(directory)
+          lastRoute = routeFor(directory.getSnapshot())
           const stopDraft = shell.state.subscribe(sync)
           const stopModel = directory.subscribe(sync)
           const stopPreference = preference.subscribe(refreshPreference)
@@ -481,16 +506,22 @@ window.__ModuleLoader__.load({
         const next = !!nextHistory
         const inline = next || (automatic && snapshot.tab && atEnd(input))
         const { options, learn, profile } = snapshot
-        const route = inline && options.route
-          ? modelChoices(directory).find(o => o.route === options.route) : routeFor(directory)
-        const reason = blocked(shell, input, next) || (!route && (inline && options.route ? 'missing' : 'unavailable'))
+        const short = input.draft.trim().length < 6
+        const mode = next ? 'next' : inline ? (short ? 'complete' : 'both') : 'rewrite'
+        // "both" can rewrite the entire draft. Only standalone predictions
+        // may opt into a separate model, and never during a session switch.
+        const selection = directory.getSnapshot()
+        const current = routeFor(selection)
+        const fixed = (mode === 'next' || mode === 'complete') && options.route
+        const route = current && fixed ? modelChoices(selection).find(o => o.route === fixed) : current
+        const reason = blocked(shell, input, next) ||
+          (!route && (switching(selection) ? 'switching' : current ? 'missing' : 'unavailable'))
         if (reason) {
           if (!automatic || reason === 'missing') { cancel(); show(reason) }
           return
         }
-        const short = input.draft.trim().length < 6
         if (automatic && !inline && short) return
-        const mode = next ? 'next' : inline ? (short ? 'complete' : 'both') : 'rewrite'
+        const routeLabel = route.label ?? selectedLabel(selection, route)
         const history = nextHistory ?? (snapshot.context ? historyFor(nodes, registry, input.draft) : [])
         const body = { provider: route.provider, model: route.model, draft: input.draft, scope }
         // Every automatic empty-box suggestion must be adoptable as soon as
@@ -507,9 +538,9 @@ window.__ModuleLoader__.load({
         if (next) predictedFor = nodes.at(-1)?.messageId
         const task = new AbortController()
         active = task
-        show('loading', { automatic, inline, next })
+        show('loading', { automatic, inline, next, routeLabel })
         const timeout = setTimeout(() => {
-          if (active === task) { cancel(); show('timeout') }
+          if (active === task) { cancel(); show('timeout', { routeLabel }) }
         }, next || mode === 'complete' ? 18000 : 40000)
         try {
           const response = await sendRequest(url, {
@@ -518,7 +549,7 @@ window.__ModuleLoader__.load({
           })
           const data = await consume(response, partial => {
             if (active !== task || !body.stream || !response.ok || !atEnd(input)) return
-            show('loading', { automatic, inline, next, partial })
+            show('loading', { automatic, inline, next, partial, routeLabel })
           })
           if (active !== task || task.signal.aborted) return
           sync()
@@ -538,7 +569,7 @@ window.__ModuleLoader__.load({
           const reference = used && used.user + used.project > 0
             ? '参考记忆 · 用户 ' + used.user + ' / 项目 ' + used.project : ''
           const extra = { automatic, next, inline: !!suffix, suffix, candidates, index: 0, rev: input.draftRev,
-            cached: !!data?.cached, reference }
+            cached: !!data?.cached, reference, routeLabel }
           if (valid && data.status === 'ready' && mode !== 'next' && mode !== 'complete' &&
               typeof data.rewrite === 'string' && data.rewrite.trim() && typeof data.intent === 'string') {
             show('ready', { ...extra, original: input.draft, intent: data.intent, text: data.rewrite, diff: false })
@@ -554,9 +585,9 @@ window.__ModuleLoader__.load({
           } else if (automatic && response.ok && (data?.status === 'changed' || (valid && inline))) {
             show('idle')
           } else if (valid && typeof data.intent === 'string') {
-            show('keep', { intent: data.intent, reference })
+            show('keep', { intent: data.intent, reference, routeLabel })
           } else {
-            show(Object.hasOwn(messages, data?.status) ? data.status : 'invalid')
+            show(Object.hasOwn(messages, data?.status) ? data.status : 'invalid', { routeLabel })
           }
         } catch {
           if (active === task) show('offline')
@@ -681,7 +712,7 @@ window.__ModuleLoader__.load({
         show('setup')
       }
       function saveOptions(options) {
-        if (options.route && !modelChoices(directory).some(m => m.route === options.route)) return false
+        if (options.route && !modelChoices(directory.getSnapshot()).some(m => m.route === options.route)) return false
         return preference.set('options', options)
       }
       return { get, subscribe, run, close, settings, cycle, toggleDiff, saveOptions, directory, sessionId,
@@ -897,8 +928,8 @@ window.__ModuleLoader__.load({
       const [failed, fail] = React.useState(false)
       const pending = React.useRef(null)
       const directory = ctrl.directory
-      React.useSyncExternalStore(fn => directory.subscribe(fn), () => directory.getSnapshot())
-      const choices = modelChoices(directory)
+      const selection = React.useSyncExternalStore(fn => directory.subscribe(fn), () => directory.getSnapshot())
+      const choices = modelChoices(selection)
       const current = { ...options, terms: options.terms.join('\n'), ...edits }
       const input = (name, convert = String) => ({
         value: current[name],
@@ -960,7 +991,7 @@ window.__ModuleLoader__.load({
               ]),
               field('候选数量', 'select', input('count', Number), [1, 2, 3].map(n => choice(n, '最多 ' + n + ' 条'))),
               field('停笔延迟', 'select', input('delay', Number), [800, 1200, 1800, 2500, 4000].map(n => choice(n, n / 1000 + ' 秒')))),
-            h('div', { className: 'dpa-note' }, '预测、续写及同时生成的优化结果使用预测模型。单独优化使用会话模型。草稿和启用的上下文将发给对应模型，空框预测也可能计费。')),
+            h('div', { className: 'dpa-note' }, '手动和自动优化都跟随当前会话。预测模型只用于空框联想和不足 6 字的单独续写。草稿和启用的上下文会发给对应模型，空框预测也可能计费。')),
           page === 1 && h(React.Fragment, null,
             field('自定义优化规则', 'textarea', { ...input('rules'), rows: 2, maxLength: 600,
               placeholder: '例如，日常提问保留我的语气，写工作总结时用正式、简练的自然段。最多 600 字。' }),
@@ -1043,7 +1074,8 @@ window.__ModuleLoader__.load({
           busy && button('取消本次优化', ctrl.close, 'dpa-plain', '取消'),
           ['budget','missing'].includes(status) && button('打开设置', ctrl.settings, 'dpa-plain', '打开设置'),
           !ready && !busy && button('关闭', ctrl.close, 'dpa-close', icon('m6 6 12 12M18 6 6 18'))),
-        state.reference && h('span', { className: 'dpa-reference' }, state.reference),
+        (state.routeLabel || state.reference) && h('span', { className: 'dpa-reference' },
+          [state.routeLabel, state.reference].filter(Boolean).join(' · ')),
         settings ? h(Settings, { ctrl, state }) :
         h('div', { key: diff ? 'diff' : status, role: 'status', className: ready ? 'dpa-suggestion' + (diff ? ' dpa-diff' : '') : 'dpa-info', dir: 'auto' },
           !ready ? messages[status] : !diff ? cleanPreview(text) :
@@ -1098,7 +1130,7 @@ window.__ModuleLoader__.load({
     .dpa-field textarea{resize:vertical;max-height:120px}
     .dpa-row{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;justify-content:space-between}
     .dpa-panel .dpa-plain{color:var(--accent);font-size:12px}
-    .dpa-reference{font-size:12px;line-height:16px;color:var(--secondary)}
+    .dpa-reference{font-size:12px;line-height:16px;color:var(--secondary);overflow-wrap:anywhere}
     .dpa-memory .dpa-row{justify-content:flex-start}.dpa-memory .dpa-row button{margin-left:auto}
     .dpa-memory-hint{margin:4px 0 12px}.dpa-memory .dpa-option label:has(:disabled){opacity:.65;cursor:default}
     .dpa-memory .dpa-mode{font-size:11px;background:color-mix(in srgb,var(--accent) 9%,transparent);color:var(--accent);padding:0 7px;border-radius:6px}

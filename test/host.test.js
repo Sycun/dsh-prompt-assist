@@ -53,7 +53,9 @@ function memoryStorage() {
 function fixture(chunks, storageDomain = memoryStorage(), services = {}) {
   let route, usage, memory, dispose
   const calls = []
+  const handlers = new Map()
   apply({
+    on(name, handler) { handlers.set(name, handler) },
     get(name) { return services[name] },
     effect(fn) { dispose = fn() },
     storageDomain,
@@ -66,7 +68,7 @@ function fixture(chunks, storageDomain = memoryStorage(), services = {}) {
     llm: {
       async prepareCall(config, signal, select) {
         signal.throwIfAborted()
-        const controls = select({}, { reasoning: { efforts: [{ id: 'off' }] } })
+        const controls = select({ maxTokens: config.maxTokens }, services.modelInfo ?? { reasoning: { efforts: [{ id: 'off' }] } })
         return { config: { ...config, ...controls }, async *stream(options) {
           calls.push(options)
           if (chunks instanceof Error) throw chunks
@@ -85,7 +87,7 @@ function fixture(chunks, storageDomain = memoryStorage(), services = {}) {
   const memoryRequest = data => memory.fetch(new Request('http://localhost' + memory.path, {
     method: 'POST', body: JSON.stringify(data), headers: { 'content-type': 'application/json' },
   }))
-  return { post, route, calls, dispose, stats, memory, memoryRequest }
+  return { post, route, calls, dispose, stats, memory, memoryRequest, emit: name => handlers.get(name)?.() }
 }
 
 test('单次请求只携带草稿和编辑指令，使用选中的模型，不带会话、工具或推理结果', async () => {
@@ -115,6 +117,22 @@ test('输入无效、大小超限或没有模型时拒绝调用', async () => {
   assert.equal((await post({ ...value, draft: '/model' })).status, 400)
   assert.equal((await post({ ...value, draft: 'x'.repeat(27000) })).status, 413)
   assert.equal(calls.length, 0)
+})
+
+test('本地或云端凭据缺失时只提示当前渠道，不泄露报错，不重试其他模型', async () => {
+  for (const failure of [
+    { code: 'PI_AI_ERROR', message: 'No API key for provider: private-provider' },
+    { code: 'MISSING_CREDENTIAL', message: 'private detail' },
+    { code: 'INVALID_CREDENTIAL', message: 'private detail' },
+    { status: 401, message: 'private detail' },
+  ]) {
+    const f = fixture([{ type: 'finish', reason: { kind: 'error', failure } }])
+    const response = await f.post()
+    assert.equal(response.status, 503)
+    assert.deepEqual(await response.json(), { status: 'credential' })
+    assert.equal(f.calls.length, 1)
+    await f.dispose()
+  }
 })
 
 for (const [title, chunks, status] of [
@@ -297,6 +315,30 @@ test('OpenCode Go 旧客户端无 scope 时逐次隔离，其他供应商仍不�
   await f.dispose()
 })
 
+test('同名模型按渠道独立准备，OpenCode 两条路由各有匿名标识，官方和本地不带标识', async () => {
+  const f = fixture(ok)
+  for (const provider of ['opencode', 'opencode-go', 'deepseek-account', 'deepseek-official', 'local']) {
+    const data = { provider, model: go.model, scope, draft }
+    assert.equal((await (await f.post(data)).json()).cached, false)
+    assert.equal(f.calls.at(-1).provider, provider)
+    assert.equal(f.calls.at(-1).model, go.model)
+  }
+  const ids = f.calls.map(c => c.sessionId)
+  assert.ok(ids[0] && ids[1] && ids[0] !== ids[1])
+  assert.deepEqual(ids.slice(2), [undefined, undefined, undefined])
+  await f.dispose()
+})
+
+test('本地模型不支持推理时不强加参数，输出受模型自身限额和插件预算双重约束', async () => {
+  for (const [cap, limit] of [[1024, 1024], [8192, 4608]]) {
+    const f = fixture(ok, undefined, { modelInfo: { defaultMaxTokens: cap } })
+    await f.post({ ...value, provider: 'local' })
+    assert.equal(f.calls[0].maxTokens, limit)
+    assert.equal(f.calls[0].reasoningEffort, undefined)
+    await f.dispose()
+  }
+})
+
 test('真实增量在模型完成前可读，不传递思考，终态含完整候选和准确用量', async () => {
   const gate = Promise.withResolvers()
   let finished = false
@@ -405,6 +447,39 @@ test('缓存 60 秒后过期', async t => {
   t.mock.timers.tick(59000)
   assert.equal((await (await f.post(data)).json()).cached, true)
   t.mock.timers.tick(1001)
+  assert.equal((await (await f.post(data)).json()).cached, false)
+  assert.equal(f.calls.length, 2)
+  await f.dispose()
+})
+
+test('同一模型换账号、密钥或配置立即失效，即使客户端尚未刷新目录', async () => {
+  const f = fixture(metered)
+  const data = { ...value, scope }
+  await f.post(data)
+  for (const event of ['credentials/reference-updated', 'credentials/record-updated',
+    'settings/document-updated', 'llm/adapters-updated', 'llm/models-updated']) {
+    assert.equal((await (await f.post(data)).json()).cached, true)
+    f.emit(event)
+    assert.equal((await (await f.post(data)).json()).cached, false, event)
+  }
+  assert.equal(f.calls.length, 6)
+  await f.dispose()
+})
+
+test('换密钥后晚到的旧请求不能重新填入缓存', async () => {
+  const gate = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const f = fixture(async function* () {
+    started.resolve()
+    await gate.promise
+    yield* metered
+  })
+  const data = { ...value, scope }
+  const old = f.post(data)
+  await started.promise
+  f.emit('credentials/reference-updated')
+  gate.resolve()
+  await old
   assert.equal((await (await f.post(data)).json()).cached, false)
   assert.equal(f.calls.length, 2)
   await f.dispose()

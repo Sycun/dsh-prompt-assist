@@ -68,7 +68,7 @@ function desktop(storage = new Map()) {
   })
   function mount(id = 's', draft = '原文') {
     const state = store({ draft, draftRev: 12, phase: 'plain', occurrences: [], attachmentIds: [] })
-    const directory = store({ current: { provider: 'p', model: 'm' }, routable: true })
+    const directory = store({ current: { provider: 'p', model: 'm' }, status: 'ready', pending: null, routable: true })
     const shell = { state, canInsertReferences: () => true, focus() {} }
     sessions.set(id, { shell, directory })
     const ctrl = slots['conversation.input.left'].inject(id).optimizer
@@ -912,7 +912,7 @@ test('仅继承旧包的三个开关，新包设置优先，不迁移学习记�
   assert.equal(b.ctrl.get().tab, true)
 })
 
-test('自选预测模型只用于灰字，规则仅用于改写，术语贯穿各入口，延时可设置', async () => {
+test('自选预测模型只用于单独预测和续写，手动和停笔优化都使用当前会话', async () => {
   const ui = composer('', [])
   const groups = [{ id: 'custom', name: '自选', models: [{ id: 'quick', name: '快速模型' }] }]
   ui.directory.update({ groups })
@@ -935,7 +935,8 @@ test('自选预测模型只用于灰字，规则仅用于改写，术语贯穿�
   ui.ctrl.close()
   ui.state.update({ draft: '请把这段会议记录', draftRev: 14 })
   ui.app.tick(1200)
-  assert.deepEqual(ui.requests[1].payload, { ...inline, draft: '请把这段会议记录', mode: 'both', rules: options.rules })
+  assert.deepEqual(ui.requests[1].payload, { ...inline, provider: 'p', model: 'm',
+    draft: '请把这段会议记录', mode: 'both', rules: options.rules })
   const manual = ui.ctrl.run()
   assert.deepEqual(ui.requests[2].payload, { scope, draft: '请把这段会议记录',
     provider: 'p', model: 'm', rules: options.rules, terms: options.terms })
@@ -957,6 +958,95 @@ test('自选预测模型只用于灰字，规则仅用于改写，术语贯穿�
   assert.equal(ui.requests.length, 5)
   const reopened = desktop(ui.app.storage).mount()
   assert.deepEqual(structuredClone(reopened.ctrl.get().options), options)
+})
+
+test('同名模型切换官方账号、API、OpenCode 和本地，自动及手动优化只用本会话选择', async () => {
+  const ui = autoComposer([], '请整理会议记录')
+  const model = 'shared'
+  const providers = ['deepseek-account', 'deepseek-official', 'opencode', 'opencode-go', 'local-profile']
+  const groups = providers.map(id => ({ id, models: [{ id: model }] }))
+  ui.directory.update({ groups })
+  assert.ok(ui.ctrl.saveOptions({ ...ui.ctrl.get().options, route: JSON.stringify(['deepseek-official', model]) }))
+  const other = ui.app.mount('other', '请整理会议记录')
+  let rev = 12
+  for (const provider of providers) {
+    const current = { provider, model }
+    ui.directory.update({ status: 'selecting', pending: current })
+    const attempt = ui.ctrl.run()
+    assert.equal(ui.ctrl.get().status, 'switching')
+    await attempt
+    ui.directory.update({ status: 'ready', pending: null, current })
+    ui.state.update({ draft: '请整理会议记录', draftRev: ++rev })
+    ui.app.tick()
+    const auto = ui.requests.at(-1)
+    assert.equal(auto.payload.mode, 'both')
+    assert.equal(auto.payload.provider, provider)
+    assert.equal(auto.payload.model, model)
+    const run = ui.ctrl.run()
+    const manual = ui.requests.at(-1)
+    assert.equal(manual.payload.provider, provider)
+    assert.equal(manual.payload.model, model)
+    assert.ok(auto.signal.aborted)
+    manual.finish('请整理本次会议记录。')
+    await run
+    assert.equal(ui.ctrl.get().status, 'ready')
+    assert.equal(ui.ctrl.get().routeLabel, model + ' · ' + provider)
+  }
+  assert.equal(ui.requests.length, 2 * providers.length)
+  const run = other.ctrl.run()
+  assert.equal(ui.requests.at(-1).payload.provider, 'p')
+  ui.requests.at(-1).finish('按主题整理记录。')
+  await run
+})
+
+test('更换密钥刷新目录时丢弃旧建议，同模型同草稿也不复用旧账号的标识', async () => {
+  const ui = composer('请整理会议记录')
+  const current = { provider: 'opencode-go', model: 'shared' }
+  ui.directory.update({ current })
+  const old = ui.ctrl.run()
+  ui.directory.update({ status: 'loading', routable: null })
+  assert.ok(ui.requests[0].signal.aborted)
+  await ui.ctrl.run()
+  assert.equal(ui.requests.length, 1)
+  ui.directory.update({ status: 'ready', routable: true })
+  const fresh = ui.ctrl.run()
+  assert.notEqual(ui.requests[0].payload.scope, ui.requests[1].payload.scope)
+  ui.requests[1].finish('新账号的结果')
+  await fresh
+  ui.requests[0].finish('旧账号的结果')
+  await old
+  assert.equal(ui.ctrl.get().text, '新账号的结果')
+  ui.directory.update({ status: 'error', routable: true })
+  const blocked = ui.ctrl.run()
+  assert.equal(ui.requests.length, 2)
+  await blocked
+  assert.equal(ui.ctrl.get().status, 'unavailable')
+})
+
+test('选择失败或切换中时，不用旧目录中的固定预测模型发送草稿或上下文', async () => {
+  const ui = autoComposer([])
+  const groups = [{ id: 'fixed', models: [{ id: 'old' }] }]
+  ui.directory.update({ groups })
+  assert.ok(ui.ctrl.saveOptions({ ...ui.ctrl.get().options, route: JSON.stringify(['fixed', 'old']) }))
+  for (const status of ['loading', 'selecting', 'error']) {
+    ui.directory.update({ status, pending: status === 'selecting' ? { provider: 'local', model: 'new' } : null })
+    const call = ui.ctrl.run(false, [{ role: 'user', text: '测试' }])
+    assert.equal(ui.requests.length, 0, status)
+    await call
+    assert.equal(ui.ctrl.get().status, status === 'error' ? 'unavailable' : 'switching')
+  }
+  assert.equal(ui.requests.length, 0)
+})
+
+test('切换失败后立即更新提示，不会显示仍在切换或改用之前的模型', async () => {
+  const ui = mount()
+  ui.directory.update({ status: 'selecting', pending: { provider: 'local', model: 'new' } })
+  const call = ui.ctrl.run()
+  assert.equal(ui.ctrl.get().status, 'switching')
+  await call
+  ui.directory.update({ status: 'error', pending: null })
+  assert.equal(ui.ctrl.get().status, 'unavailable')
+  assert.equal(ui.requests.length, 0)
 })
 
 test('学习默认关闭，主动开启后仅记录聚合数值，采纳三次才使用偏好，清空即失效', async () => {

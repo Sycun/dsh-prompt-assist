@@ -48,13 +48,26 @@ function createCache() {
   }
 }
 
+// Return only a fixed status. Adapter errors may contain private details.
+function modelFailure(error) {
+  const missingPiKey = error?.code === 'PI_AI_ERROR' && typeof error.message === 'string' &&
+    error.message.startsWith('No API key for provider:')
+  if (missingPiKey || error?.code === 'MISSING_CREDENTIAL' || error?.code === 'INVALID_CREDENTIAL' ||
+      error?.status === 401) return 'credential'
+  return 'model'
+}
+
 async function generate(llm, { provider, model, scope }, input, maxTokens, signal, receipt, delta) {
   const { draft, mode = 'rewrite', history = [] } = input
   signal.throwIfAborted()
   const call = await llm.prepareCall({ provider, model, maxTokens }, signal,
     (controls, info) => {
       const effort = info.reasoning?.efforts?.[0]?.id
-      return effort === undefined ? controls : { ...controls, reasoningEffort: effort }
+      return {
+        ...controls,
+        maxTokens: Math.min(maxTokens, info.defaultMaxTokens ?? maxTokens),
+        ...(effort === undefined ? {} : { reasoningEffort: effort }),
+      }
     })
   signal.throwIfAborted()
   const message = createUserMessage({
@@ -64,9 +77,9 @@ async function generate(llm, { provider, model, scope }, input, maxTokens, signa
   // Pi maps sessionId to the required x-opencode-session header. Derive it
   // from the editor's random scope, never from a DSH session or draft.
   const options = { ...call.config, system: systemFor(input), messages: [message], signal }
-  if (provider === 'opencode-go') {
+  if (provider === 'opencode' || provider === 'opencode-go') {
     options.sessionId = scope
-      ? createHash('sha256').update('dsh-prompt-assist:' + scope).digest('hex').slice(0, 32)
+      ? createHash('sha256').update('dsh-prompt-assist:' + provider + ':' + scope).digest('hex').slice(0, 32)
       : randomUUID()
   }
   const stream = call.stream(options)
@@ -78,7 +91,7 @@ async function generate(llm, { provider, model, scope }, input, maxTokens, signa
     signal.throwIfAborted()
     if (finish !== undefined) return { status: 'invalid' }
     assembler.push(chunk)
-    if (chunk.type === 'finish') finish = chunk.reason.kind
+    if (chunk.type === 'finish') finish = chunk.reason
     if (chunk.type === 'usage') receipt.tokens = tokenCounts(chunk.usage) ?? receipt.tokens
     if (!delta || mode === 'rewrite') continue
     if (chunk.type === 'block-start') kinds.set(chunk.index, chunk.blockType)
@@ -96,7 +109,7 @@ async function generate(llm, { provider, model, scope }, input, maxTokens, signa
   }
   signal.throwIfAborted()
   // BlockAssembler.finish alone falls back to "stop" for an interrupted stream.
-  if (finish !== 'stop') return { status: finish === 'error' ? 'model' : 'incomplete' }
+  if (finish?.kind !== 'stop') return { status: finish?.kind === 'error' ? modelFailure(finish.failure) : 'incomplete' }
   const blocks = assembler.blocks()
   if (blocks.some(block => block.type !== 'text' && block.type !== 'reasoning')) return { status: 'invalid' }
   const text = blocks.filter(block => block.type === 'text').map(block => block.text).join('')
@@ -130,6 +143,17 @@ export function apply(ctx) {
   const ledger = createLedger(ctx)
   const memory = createMemory(ctx)
   const cache = createCache()
+  // Mirror the DSH model directory invalidations. An unchanged provider/model
+  // pair can now point to a different account or endpoint. Never read keys.
+  let generation = 0
+  function invalidate() {
+    generation++
+    cache.clear()
+  }
+  for (const event of ['credentials/record-updated', 'credentials/reference-updated',
+    'settings/document-updated', 'llm/adapters-updated', 'llm/models-updated']) {
+    ctx.on(event, invalidate)
+  }
   const pending = new Set()
   ctx.effect(() => async () => {
     lifetime.abort()
@@ -168,6 +192,7 @@ export function apply(ctx) {
   })
 
   async function preview(value, input, signal, deadline, delta) {
+    const startedIn = generation
     const { mode = 'rewrite' } = input
     if (mode === 'next' && !input.history) return { status: 'keep', stats: await ledger.read(), cached: false }
     if (value.memory) {
@@ -189,8 +214,8 @@ export function apply(ctx) {
     let result
     try {
       result = await generate(ctx.llm, value, input, reservation.maxTokens, signal, receipt, delta)
-    } catch {
-      result = { status: deadline.aborted ? 'timeout' : 'model' }
+    } catch (error) {
+      result = { status: deadline.aborted ? 'timeout' : modelFailure(error) }
     }
     const stats = await ledger.settle(reservation, receipt)
     if (input.memories?.length && ['ready', 'keep'].includes(result.status)) {
@@ -198,7 +223,7 @@ export function apply(ctx) {
       for (const row of input.memories) used[row.scope]++
       result = { ...result, memoryUsed: used }
     }
-    if (!signal.aborted) cache.put(key, result)
+    if (!signal.aborted && startedIn === generation) cache.put(key, result)
     return { ...result, stats, cached: false }
   }
 
@@ -229,7 +254,7 @@ export function apply(ctx) {
       if (value.stream) return ndjson(run, abort)
       try {
         const { stats, cached, ...result } = await run()
-        const status = ['timeout', 'model'].includes(result.status) ? 503 : 200
+        const status = ['timeout', 'model', 'credential'].includes(result.status) ? 503 : 200
         return response(status, value.scope ? { ...result, stats, cached } : result)
       } catch { return response(503, { status: 'storage' }) }
     },
