@@ -68,6 +68,7 @@ function fixture(chunks, storageDomain = memoryStorage(), services = {}) {
     llm: {
       async prepareCall(config, signal, select) {
         signal.throwIfAborted()
+        if (services.prepareError) throw services.prepareError
         const controls = select({ maxTokens: config.maxTokens }, services.modelInfo ?? { reasoning: { efforts: [{ id: 'off' }] } })
         return { config: { ...config, ...controls }, async *stream(options) {
           calls.push(options)
@@ -117,6 +118,78 @@ test('输入无效、大小超限或没有模型时拒绝调用', async () => {
   assert.equal((await post({ ...value, draft: '/model' })).status, 400)
   assert.equal((await post({ ...value, draft: 'x'.repeat(27000) })).status, 413)
   assert.equal(calls.length, 0)
+})
+
+test('选区和同文整稿隔离缓存，模型实际收到的只有片段，越界请求不触发调用', async () => {
+  const fragment = '说说哪里变了。'
+  const edit = { intent: '说明变化', rewrite: '概括主要变化。', detail: '把相近的变化放在一起说明。' }
+  const { post, calls, dispose } = fixture([piece(0, 'text', JSON.stringify(edit)), stop])
+  const request = { ...value, draft: fragment, scope: 'a'.repeat(32) }
+  const selected = { ...request, selection: true }
+  for (const extra of [
+    { history: [] }, { history: [{ role: 'user', text: '其他文字' }] }, { memory: { user: true } },
+    { memories: [{ scope: 'project', text: '风格' }] }, { mode: 'both' }, { count: 3 },
+  ]) assert.equal((await post({ ...selected, ...extra })).status, 400)
+  assert.equal(calls.length, 0)
+  const full = await (await post(request)).json()
+  assert.equal(full.expanded, undefined)
+  const part = await (await post({ ...selected, prefix: '不应传递', context: '不应传递', end: 5 })).json()
+  assert.equal(part.cached, false)
+  assert.equal(part.expanded, fragment + edit.detail)
+  assert.equal((await (await post(selected)).json()).cached, true)
+  assert.equal(calls.length, 2)
+  assert.deepEqual(JSON.parse(calls[1].messages[0].content[0].text), { draft: fragment, selection: true })
+  assert.notEqual(calls[0].system, calls[1].system)
+  assert.match(calls[1].system, /选区/)
+  await dispose()
+})
+
+test('本地提取数量核对信息，不回传被拒绝的候选，也不额外调用模型', async () => {
+  const candidate = { intent: '修改数量', rewrite: '请列一份交接清单：周五前交 4 项，再补充说明。' }
+  const f = fixture([piece(0, 'text', JSON.stringify(candidate)), stop])
+  const request = { ...value, draft: '请列个交接清单，周五前交 3 项。', scope: 'a'.repeat(32) }
+  const result = await (await f.post(request)).json()
+  assert.equal(result.cached, false)
+  assert.equal(result.status, 'changed')
+  assert.deepEqual(result.review, { kind: 'quantity', counts: { before: '3项', after: '4项' } })
+  assert.equal(result.rewrite, undefined)
+  assert.ok(!JSON.stringify(result).includes('再补充说明'))
+  assert.equal(f.calls.length, 1)
+  await f.dispose()
+})
+
+test('分配范围改变时整稿、选区、流式和自动请求都不回传改写或写入缓存', async () => {
+  const source = '张三负责设计，李四负责测试，周五前交 3 项。'
+  const candidate = { intent: '安排交接', rewrite: source.replace('前交', '前各交'), detail: '按职责分行展示。' }
+  const f = fixture([piece(0, 'text', JSON.stringify(candidate)), stop])
+  const request = { ...value, draft: source, scope: 'a'.repeat(32) }
+  const variants = [{}, { stream: true }, { selection: true }, { selection: true, stream: true }, { mode: 'both' }]
+  for (const options of variants) {
+    const raw = await (await f.post({ ...request, ...options })).text()
+    assert.doesNotMatch(raw, /各交|按职责|恢复原分工/)
+    const result = JSON.parse(raw.trim())
+    assert.equal(result.cached, false)
+    assert.equal(result.status, 'changed')
+    assert.deepEqual(result.review, { kind: 'quantity', changes: [{ key: '分配范围', before: '3项', after: '各3项' }] })
+  }
+  assert.equal(f.calls.length, variants.length)
+  await f.dispose()
+})
+
+test('服务端生成分工差异和修复稿，拒收模型伪造的检查信息，不产生额外调用', async () => {
+  const original = '张三负责设计，李四负责测试。'
+  const changed = { intent: '整理分工', rewrite: '请按分工，张三负责测试，李四负责设计。' }
+  const chunks = extra => [piece(0, 'text', JSON.stringify({ ...changed, ...extra })), stop]
+  const f = fixture(chunks())
+  const data = await (await f.post({ ...value, draft: original, selection: true })).json()
+  assert.equal(data.status, 'changed')
+  assert.equal(data.review.kind, 'assignment')
+  assert.equal(data.review.repaired, '请按分工，' + original)
+  assert.equal(data.rewrite, undefined)
+  assert.equal(f.calls.length, 1)
+  const bad = fixture(chunks({ review: { kind: 'assignment', repaired: '直接提交' } }))
+  const rejected = await (await bad.post({ ...value, draft: original })).json()
+  assert.deepEqual(rejected, { status: 'invalid' })
 })
 
 test('本地或云端凭据缺失时只提示当前渠道，不泄露报错，不重试其他模型', async () => {
@@ -270,6 +343,77 @@ const metered = [ok[1], measured, stop]
 const textDelta = text => ({ type: 'text-delta', index: 1, text })
 const events = async response => (await response.text()).trim().split('\n').map(line => JSON.parse(line))
 const snapshot = async (fixture, body) => (await (await fixture.stats(body)).json()).stats
+
+test('DeepSeek 账号与 API 的 Flash、Pro 均保留当前路由，改写和联想不需要 OpenCode 会话头', async () => {
+  const tail = '整理成清单。'
+  const continuation = [piece(0, 'text', JSON.stringify({ suffix: tail })), stop]
+  for (const provider of ['deepseek-account', 'deepseek-official']) {
+    const f = fixture(function* (call) {
+      const input = JSON.parse(call.messages[0].content[0].text)
+      if (input.selection) assert.deepEqual(input, { draft, selection: true })
+      yield* (input.mode === 'next' ? predicted : input.mode ? continuation : ok)
+    })
+    for (const model of ['deepseek-flash', 'deepseek-v4-pro']) {
+      for (const input of [{ draft }, { draft, selection: true }, { mode: 'next', draft: '', history },
+        { mode: 'complete', draft: prefix }, { mode: 'both', draft: prefix }]) {
+        const response = await f.post({ ...input, provider, model, stream: true, scope })
+        const result = (await events(response)).at(-1)
+        assert.equal(result.type, 'done')
+        if (input.mode) assert.equal(result.suffix, input.mode === 'next' ? suffix : tail)
+        else assert.equal(result.rewrite, rewrite)
+        const call = f.calls.at(-1)
+        assert.equal(call.provider, provider)
+        assert.equal(call.model, model)
+        assert.equal(call.reasoningEffort, 'off')
+        assert.equal(call.sessionId, undefined)
+        assert.equal(call.tools, undefined)
+      }
+    }
+    assert.equal(f.calls.length, 10)
+    await f.dispose()
+  }
+})
+
+test('DeepSeek 官方两条渠道的错误按 DSH 类型区分，非流式与流式均不回传上游详情', async () => {
+  for (const [code, status, http] of [
+    ['ACCOUNT_SIGN_IN_REQUIRED', 'credential'], ['ACCOUNT_TOKEN_INVALID', 'credential'],
+    ['AUTH', 'credential', 401], ['AUTH', 'forbidden', 403], ['AUTH', 'credential'],
+    ['ACCOUNT_QUOTA', 'quota'], ['QUOTA', 'quota', 402], ['RATE_LIMIT', 'rate', 429],
+    ['MODEL_UNSUPPORTED', 'unsupported'], ['CLIENT_UPGRADE_REQUIRED', 'upgrade'],
+    ['TIMEOUT', 'timeout'], ['TRANSPORT', 'network'], ['STREAM_CLOSED', 'incomplete'],
+    ['MESSAGES_IDLE', 'timeout'], ['SERVER', 'model', 503], ['QUOTA', 'quota', 429],
+  ]) {
+    const failure = { code, status: http, message: 'private detail' }
+    const f = fixture([{ type: 'finish', reason: { kind: 'error', failure } }])
+    const provider = code.startsWith('ACCOUNT_') ? 'deepseek-account' : 'deepseek-official'
+    const data = { draft, model: 'deepseek-flash', provider }
+    const reply = await f.post(data)
+    assert.equal(reply.status, status === 'incomplete' ? 200 : 503, code)
+    assert.deepEqual(await reply.json(), { status }, code)
+    const stream = await events(await f.post({ ...data, stream: true }))
+    assert.equal(stream.at(-1).status, status, code)
+    assert.doesNotMatch(JSON.stringify(stream), /private detail/)
+    assert.deepEqual(f.calls.map(c => c.provider), [provider, provider])
+    await f.dispose()
+  }
+})
+
+test('模型目录准备失败时也读取 DSH 的嵌套错误，不发起推理', async () => {
+  for (const [failure, status] of [
+    [{ code: 'AUTH', status: 403 }, 'forbidden'],
+    [{ code: 'UNKNOWN_MODEL' }, 'unsupported'],
+    [{ code: 'MODEL_LISTING_TIMEOUT' }, 'timeout'],
+    [{ code: 'ACCOUNT_SIGN_IN_REQUIRED' }, 'credential'],
+  ]) {
+    const prepareError = Object.assign(new Error('private detail'), { failure })
+    const f = fixture([], memoryStorage(), { prepareError })
+    const reply = await f.post({ draft, provider: 'deepseek-account', model: 'deepseek-flash' })
+    assert.equal(reply.status, 503)
+    assert.deepEqual(await reply.json(), { status })
+    assert.equal(f.calls.length, 0)
+    await f.dispose()
+  }
+})
 
 const go = { provider: 'opencode-go', model: 'deepseek-v4.1-flash' }
 

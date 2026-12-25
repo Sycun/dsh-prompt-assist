@@ -1,7 +1,7 @@
 {
   "name": "dsh-prompt-assist",
-  "version": "0.7.5",
-  "description": "由 AI 根据任务和上下文优化提示词，支持自然段、短句和自定义结构。自动预览下一句或半句续写，按 Tab 采纳灰字。",
+  "version": "0.8.1",
+  "description": "沿用当前会话模型优化整稿或选区，核对原意，跟随输入缩短灰字。Tab 填入草稿，连续拒绝后自动降低打扰。",
   "type": "module",
   "main": "./index.js",
   "icon": "./icon.svg",
@@ -14,6 +14,7 @@
   "files": [
     "index.js",
     "policy.js",
+    "relations.js",
     "usage.js",
     "memory.js",
     "auto-memory.js",

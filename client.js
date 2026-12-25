@@ -12,11 +12,18 @@ window.__ModuleLoader__.load({
       loading: '正在优化提示词…',
       keep: '已保留原文。如需进一步优化，可补充任务对象或目标。',
       changed: '改写可能改变原意。已保留原文，可重新优化。',
+      selection: '请重新选择完整的普通文字，避免截断术语、数字、引文或代码。未提交草稿。',
       input: '请检查草稿或设置是否含敏感信息，草稿应为 4000 字符以内的普通文本。',
       rich: '含附件、引用或命令的草稿不参与优化，以免丢失内容。',
       locked: '输入框暂时不可编辑，原文已保留。',
       model: '模型调用失败。请检查当前模型和账号状态，或稍后重试。',
-      credential: '当前渠道缺少可用凭据。请在 DSH 的模型设置中检查账号或密钥。未改用其他渠道。',
+      credential: '请在 DSH 中检查当前账号的登录状态或 API 密钥。未改用其他渠道。',
+      forbidden: '当前账号没有使用所选模型的权限。请在 DSH 中检查模型授权。',
+      quota: '当前渠道的可用额度不足。请检查所选账号或 API 的用量。',
+      rate: '当前渠道请求过于频繁，请稍后重试。草稿已保留。',
+      unsupported: '当前渠道不支持这个模型，请在输入框重新选择可用模型。',
+      upgrade: '当前渠道要求更新 DSH，请更新后重试。草稿已保留。',
+      network: '无法连接当前模型，请检查网络或本机模型服务。草稿已保留。',
       switching: '正在更新模型或账号，请等切换完成后再试。',
       unavailable: '请先在输入框选择可用的模型。',
       timeout: '优化超时，已保留原文。',
@@ -40,13 +47,63 @@ window.__ModuleLoader__.load({
         Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('')
     }
 
-    function blocked(shell, input, allowEmpty = false) {
+    function blocked(shell, input, allowEmpty = false, span) {
       if (input.phase !== 'plain' || input.attachmentIds.length || input.occurrences.length
           || shell.draftSnapshot?.quotes?.length || /^\s*[/!]/.test(input.draft)) return 'rich'
       if (!allowEmpty && !input.draft.trim()) return 'setup'
-      if (input.draft.length > 4000) return 'input'
+      if ((span ? span.end - span.start : input.draft.length) > 4000) return 'input'
       if (!shell.canInsertReferences()) return 'locked'
       return null
+    }
+
+    // DSH uses UTF-16 offsets in the plain draft. Trim the range rather
+    // than the replacement so surrounding indentation survives unchanged.
+    function trimmedSpan({ draft, draftRev }, range) {
+      if (!range) return
+      let { start, end } = range
+      if (range.draftRev !== draftRev || !Number.isInteger(start) || !Number.isInteger(end) ||
+          start < 0 || end <= start || end > draft.length) return
+      const raw = draft.slice(start, end)
+      if (!raw.trim()) return
+      start += raw.length - raw.trimStart().length
+      end -= raw.length - raw.trimEnd().length
+      return { start, end, draftRev }
+    }
+    function selectedSpan(input, range, terms) {
+      const { draft } = input
+      const span = trimmedSpan(input, range)
+      if (!span) return
+      const { start, end } = span
+      const chars = new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(draft)
+      if (chars.containing(start)?.index !== start || (end < draft.length && chars.containing(end)?.index !== end)) return
+      const crosses = (index, limit) => (index < start && start < limit) || (index < end && end < limit)
+      const units = /\x60{3}[\s\S]*?(?:\x60{3}|$)|~~~[\s\S]*?(?:~~~|$)|\x60[^\x60\n]+\x60|“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"|\{\{[^{}]+\}\}|\$\{[^{}]+\}|https?:\/\/[^\s，。；、！？“”<>]+|(?<![\w.+-])[\w.+-]+@[\w.-]+|\d+(?:[.:/-]\d+)*(?:[ \t]*(?:[%％]|万|亿|年|月|周|天|小时|分钟|秒|元|页|行|字|段|条|项|次|个|人|份|篇))?/gu
+      // A selection may have excluded the label that the host's sensitive
+      // data filter needs to recognize a value. Inspect boundaries locally.
+      const secrets = /(?:password|passwd|api[_ -]?key|secret|access[_ -]?token|authorization|密码|密钥|验证码|令牌)\s*["']?\s*[:=：][^\n，。；;,]*|\bbearer\s+\S+|-----BEGIN [^-\n]*PRIVATE KEY[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)/giu
+      for (const m of draft.matchAll(secrets)) if (m.index < end && m.index + m[0].length > start) return
+      const numbers = /(?<![零〇一二三四五六七八九十百千万两])[零〇一二三四五六七八九十百千万两]+(?:万|亿|年|月|周|天|小时|分钟|秒|元|页|行|字|段|条|项|次|个|人|份|篇)/gu
+      const paths = /(?:[A-Za-z]:[\\/]|(?:~|\.{1,2})?\/)[\p{L}\p{N}_./\\@+-]+|--[\w-]+/gu
+      const patterns = [units, numbers, paths, ...terms.map(t => new RegExp(t.replace(/[.*+?^{}$()|[\]\\]/g, '\\$&'), 'giu'))]
+      for (const pattern of patterns) {
+        for (const match of draft.matchAll(pattern)) {
+          if (match.index >= end) break
+          if (crosses(match.index, match.index + match[0].length)) return
+        }
+      }
+      return span
+    }
+    // A user often leaves the sentence terminator outside a selection.
+    // The preview must show exactly what insertText will put in the gap.
+    function fitSelection(text, input, span, detail = false) {
+      if (!span) return text
+      const { draft } = input
+      const next = draft.slice(span.end).match(/^[ \t]*([^ \t])/u)?.[1] ?? ''
+      if (detail && ((next && !/[。！？.!?\n\r]/u.test(next) && !/[。！？.!?]/u.test(draft[span.end - 1])) ||
+          !/(?:^|[。！？.!?\n\r])[ \t]*$/u.test(draft.slice(0, span.start)))) return
+      if (/[，。！？、；：,.!?;:]/u.test(next) && !/[，。！？、；：,.!?;:]/u.test(draft[span.end - 1]) &&
+          (text.endsWith(next) || /[。.]/u.test(text.at(-1)))) return text.slice(0, -1)
+      return text
     }
 
     // Only project the active session's loaded chat when making a request.
@@ -175,7 +232,7 @@ window.__ModuleLoader__.load({
     }
 
     function createPreference(ctx) {
-      const keys = { auto: 'autoPreview.v1', tab: 'tab.v1', context: 'context.v1',
+      const keys = { auto: 'autoPreview.v1', tab: 'tab.v1', context: 'context.v1', adaptive: 'adaptive.v1',
         learn: 'learning.v1', memory: 'memory.v1', options: 'options.v1', profile: 'counts.v1' }
       const key = name => 'dsh-prompt-assist.' + keys[name]
       const observers = new Set()
@@ -190,7 +247,7 @@ window.__ModuleLoader__.load({
           if (name === 'memory') return permissions(JSON.parse(raw || 'null'))
           if (name === 'options') return parseOptions(JSON.parse(raw || 'null')) ?? optionsDefault
           if (name === 'profile') return counts(JSON.parse(raw || '{}'))
-          return raw === null ? name === 'tab' || name === 'context' : raw === 'true'
+          return raw === null ? name === 'tab' || name === 'context' || name === 'adaptive' : raw === 'true'
         } catch { return name === 'memory' ? noMemory : name === 'profile' ? counts() : name === 'options' ? optionsDefault : false }
       }
       let value = { ...Object.fromEntries(Object.keys(keys).map(k => [k, read(k)])), saveError: false }
@@ -242,7 +299,7 @@ window.__ModuleLoader__.load({
 
     function validSuffix(text) {
       return typeof text === 'string' && text.trim() && text.length <= 160 &&
-        !/[\x00-\x1f\x7f\u2028\u2029\u202A-\u202E\u2066-\u2069]/u.test(text)
+        !/[\x00-\x1f\x7f\u2028\u2029\u202A-\u202E\u2066-\u2069\uD800-\uDFFF]/u.test(text)
     }
     async function consume(response, onDelta) {
       if (!response.headers?.get('content-type')?.includes('ndjson')) return response.json()
@@ -283,17 +340,19 @@ window.__ModuleLoader__.load({
 
     function createController(shell, directory, preference, registry, sessionId) {
       let scope
-      let snapshot = { status: 'idle', ...preference.get() }
+      let snapshot = { status: 'idle', quiet: 'normal', ...preference.get() }
       const listeners = new Set()
       let detach, timer, active, lastInput, lastRoute, editor, actions
       let nodes = []
       let editing = false
       let busy = false, nextTimer, predictedFor, paused
       let replyPending = false, completedId
+      let composition, settleTimer, quietTimer, quietUntil, historyTimer
+      let quiet = 'normal', declines = [], selected = false
       const get = () => snapshot
       function publish() { for (const notify of listeners) notify() }
       function show(status, extra = {}) {
-        snapshot = { status, ...extra, ...preference.get() }
+        snapshot = { ...extra, status, quiet, selected, ...preference.get() }
         if (editor) {
           const hint = snapshot.suffix || snapshot.partial
           if (snapshot.partial) editor.setAttribute('data-dpa-streaming', '')
@@ -315,29 +374,62 @@ window.__ModuleLoader__.load({
       function cancel() {
         stopNext()
         clearTimeout(timer)
+        clearTimeout(settleTimer)
+        composition = undefined
         active?.abort()
         active = undefined
       }
       function close() { cancel(); show('idle') }
+      // Rejection history is local to this controller. Blur, ordinary edits,
+      // ignored previews, unfinished responses and manual work are neutral.
+      function resetQuiet() {
+        clearTimeout(quietTimer)
+        quietUntil = undefined
+        declines = []
+        quiet = 'normal'
+      }
+      function resume() {
+        resetQuiet()
+        snapshot = { ...snapshot, quiet }
+        publish()
+      }
+      function dismiss(offer = snapshot.offer) {
+        if (offer !== snapshot.offer) return
+        if (snapshot.adaptive && snapshot.automatic && (snapshot.suffix || snapshot.status === 'ready')) {
+          const now = Date.now()
+          declines = declines.filter(t => now - t < 120000)
+          declines.push(now)
+          if (declines.length >= 2) {
+            quiet = declines.length >= 3 || !snapshot.tab ? 'paused' : 'tail'
+            clearTimeout(quietTimer)
+            const duration = quiet === 'paused' ? 300000 : 120000
+            quietUntil = now + duration
+            quietTimer = setTimeout(resume, duration)
+          }
+        }
+        close()
+      }
       function refreshPreference() {
         const pref = preference.get()
+        if (!pref.adaptive || !pref.auto || pref.tab !== snapshot.tab) resetQuiet()
+        if (composition && (pref.tab !== snapshot.tab || pref.auto !== snapshot.auto)) cancel()
         if (!pref.auto || !pref.tab || !pref.context) stopNext()
         if (!pref.auto || pref.options !== snapshot.options) clearTimeout(timer)
         if (snapshot.status !== 'setup' && (
             pref.options !== snapshot.options || pref.memory !== snapshot.memory || pref.learn !== snapshot.learn || (!pref.auto && snapshot.automatic) || pref.context !== snapshot.context ||
             (!pref.tab && snapshot.inline))) return close()
-        snapshot = { ...snapshot, ...pref }
+        snapshot = { ...snapshot, ...pref, quiet }
         publish()
       }
       function editorReady() {
-        return editor?.isContentEditable && !editor.hasAttribute('data-composer-composing') &&
+        return !composition && editor?.isContentEditable && !editor.hasAttribute('data-composer-composing') &&
           !editor.hasAttribute('aria-activedescendant') && !editor.style.getPropertyValue('--dsh-composer-hint') &&
           (!shell.editor || shell.editor.getRootElement() === editor)
       }
       function atEnd(input) {
         if (document.activeElement !== editor || !editorReady()) return false
         const span = actions.captureInsertion()
-        return span.draftRev === input.draftRev && span.start === span.end && span.end === input.draft.length
+        return span?.draftRev === input.draftRev && span.start === span.end && span.end === input.draft.length
       }
       function justAnswered() {
         return completedId && completedId === nodes.at(-1)?.messageId
@@ -365,7 +457,8 @@ window.__ModuleLoader__.load({
       }
       function canPredict() {
         const answer = nodes.at(-1)
-        return !busy && !editing && snapshot.status === 'idle' && snapshot.auto && snapshot.tab &&
+        return !busy && !editing && quiet === 'normal' && !composition && historyTimer === undefined &&
+          snapshot.status === 'idle' && snapshot.auto && snapshot.tab &&
           snapshot.context && editor && answer?.kind === 'assistant' && answer.messageId &&
           !answer.interrupted && (predictedFor !== answer.messageId || !!paused)
       }
@@ -394,6 +487,9 @@ window.__ModuleLoader__.load({
         }, 400)
       }
       function blur() {
+        if (composition) close()
+        clearTimeout(timer)
+        if (snapshot.automatic && !snapshot.next && snapshot.status === 'loading') close()
         if (!justAnswered()) {
           clearTimeout(nextTimer)
           nextTimer = undefined
@@ -411,12 +507,66 @@ window.__ModuleLoader__.load({
         dismissInline()
       }
       function schedule() {
-        if (!snapshot.auto || editing || document.hidden || !lastRoute ||
+        if (!snapshot.auto || editing || composition || quiet === 'paused' || document.hidden || !lastRoute ||
             lastInput.draft.trim().length < (snapshot.tab && editor ? 2 : 6) || blocked(shell, lastInput)) return
         timer = setTimeout(() => {
           if (snapshot.auto && !document.hidden && document.hasFocus() &&
-              !editor?.hasAttribute('data-composer-composing')) void run(true)
+              (!editor || atEnd(lastInput))) void run(true)
         }, snapshot.options.delay)
+      }
+      // Observe native undo/redo before Lexical publishes its draft. Let it
+      // handle the event; only suppress automatic work for this edit turn.
+      function historyEdit(e) {
+        if (e.isComposing || e.altKey || composition || e.target !== editor) return
+        const shortcut = (e.metaKey || e.ctrlKey) && (/^z$/i.test(e.key) || (e.ctrlKey && /^y$/i.test(e.key)))
+        if (!shortcut && e.inputType !== 'historyUndo' && e.inputType !== 'historyRedo') return
+        clearTimeout(historyTimer)
+        historyTimer = setTimeout(() => { historyTimer = undefined }, 0)
+        close()
+      }
+      // Keep only the validated tail. The rewrite and its diff were computed
+      // for a different revision, even when one of the completions still fits.
+      function follow(previous, preview, input) {
+        if (!preview.suffix || preview.rev !== previous.draftRev || !snapshot.tab || editing ||
+            !input.draft.startsWith(previous.draft) || blocked(shell, input, true) ||
+            document.hidden || !document.hasFocus() || !atEnd(input)) return false
+        const typed = input.draft.slice(previous.draft.length)
+        if (typed && typed === preview.suffix) { close(); return true }
+        const candidates = preview.candidates.filter(s => s.startsWith(typed))
+          .map(s => s.slice(typed.length)).filter(validSuffix)
+        if (!candidates.length) {
+          if (!preview.candidates.includes(typed)) return false
+          close()
+          return true
+        }
+        const index = Math.max(0, candidates.indexOf(preview.suffix.slice(typed.length)))
+        const { automatic, routeLabel, cached, reference } = preview
+        cancel()
+        show('ghost', { automatic, routeLabel, cached, reference, rev: input.draftRev, offer: {},
+          inline: true, next: !input.draft && preview.next, suffix: candidates[index], candidates, index })
+        return true
+      }
+      function startComposition() {
+        const pending = composition ?? { input: lastInput, preview: snapshot }
+        close()
+        composition = pending
+      }
+      function finishComposition() {
+        const pending = composition
+        if (!pending) return
+        // Lexical may publish the committed characters after compositionend.
+        let tries = 0
+        function settle() {
+          if (composition !== pending) return
+          if (editor.hasAttribute('data-composer-composing') && tries++ < 10) {
+            settleTimer = setTimeout(settle, 16)
+            return
+          }
+          composition = undefined
+          if (!atEnd(lastInput) || follow(pending.input, pending.preview, lastInput)) return
+          if (lastInput.draft !== pending.input.draft) schedule()
+        }
+        settleTimer = setTimeout(settle, 0)
       }
       function sync() {
         const input = shell.state.getSnapshot()
@@ -427,15 +577,20 @@ window.__ModuleLoader__.load({
         // DSH invalidates the directory while reloading credentials, even
         // when the provider and model will have the exact same names.
         if (route && !sameRoute) scope = newScope()
-        const reset = changed || !sameRoute || input.phase !== lastInput.phase
+        const previous = lastInput
+        const invalidated = !sameRoute || input.phase !== lastInput.phase
           || input.attachmentIds.length !== lastInput.attachmentIds.length
           || input.occurrences.length !== lastInput.occurrences.length
         lastInput = input
         lastRoute = route
-        if (!reset) {
+        if (!changed && !invalidated) {
           if (snapshot.status === 'switching' && !switching(selection)) show('unavailable')
           return
         }
+        selected = false
+        if (historyTimer !== undefined) return close()
+        if (!invalidated && composition) return
+        if (!invalidated && input.draft !== previous.draft && follow(previous, snapshot, input)) return
         close()
         if (!input.draft) scheduleNext()
         else if (changed && sameRoute) schedule()
@@ -446,6 +601,11 @@ window.__ModuleLoader__.load({
       }
       function subscribe(notify) {
         if (!listeners.size) {
+          if (quietUntil) {
+            const remaining = quietUntil - Date.now()
+            if (remaining <= 0) resetQuiet()
+            else quietTimer = setTimeout(resume, remaining)
+          }
           scope = newScope()
           lastInput = shell.state.getSnapshot()
           lastRoute = routeFor(directory.getSnapshot())
@@ -469,6 +629,7 @@ window.__ModuleLoader__.load({
           listeners.delete(notify)
           if (listeners.size) return
           detach()
+          clearTimeout(quietTimer)
           close()
           lastInput = lastRoute = undefined
         }
@@ -477,7 +638,7 @@ window.__ModuleLoader__.load({
         const next = current ?? []
         const previous = nodes.at(-1), latest = next.at(-1)
         const changed = nodes.length !== next.length || previous?.messageId !== latest?.messageId ||
-          ((snapshot.next || paused) && !sameAnswer(previous, latest))
+          ((snapshot.next || paused || composition?.preview.next) && !sameAnswer(previous, latest))
         busy = responding
         if (running) {
           replyPending = true
@@ -487,46 +648,60 @@ window.__ModuleLoader__.load({
           replyPending = false
         }
         if (changed || busy) stopNext()
-        if ((snapshot.context && changed && (snapshot.inline || snapshot.status === 'ready' || active)) ||
-            (busy && snapshot.next && snapshot.automatic)) close()
+        if ((snapshot.context && changed && (snapshot.inline || snapshot.status === 'ready' || snapshot.review || active || composition)) ||
+            (busy && (composition || (snapshot.next && snapshot.automatic)))) close()
         nodes = next
         scheduleNext()
       }
       async function run(automatic = false, nextHistory) {
         const input = shell.state.getSnapshot()
         const next = !!nextHistory
-        const inline = next || (automatic && snapshot.tab && atEnd(input))
+        if (composition || editor?.hasAttribute('data-composer-composing') ||
+            (automatic && (quiet === 'paused' || (!next && editor && !atEnd(input))))) return
         const { options, learn, profile } = snapshot
+        const manualEdit = !automatic && !next
+        const range = manualEdit && actions?.captureInsertion()
+        const choosing = manualEdit && (selected || (range && range.start !== range.end))
+        const span = choosing ? selectedSpan(input, range, options.terms) : null
+        if ((choosing && !span) || (manualEdit && actions && range?.draftRev !== input.draftRev)) {
+          cancel()
+          show('selection')
+          return
+        }
+        const inline = next || (automatic && snapshot.tab && atEnd(input))
         const short = input.draft.trim().length < 6
-        const mode = next ? 'next' : inline ? (short ? 'complete' : 'both') : 'rewrite'
+        if (automatic && !inline && (short || quiet === 'tail')) return
+        const mode = next ? 'next' : inline ? (short || quiet === 'tail' ? 'complete' : 'both') : 'rewrite'
         // Every mode uses the owning session's current selection at dispatch.
         const selection = directory.getSnapshot()
         const route = routeFor(selection)
-        const reason = blocked(shell, input, next) ||
+        const reason = blocked(shell, input, next, span) ||
           (!route && (switching(selection) ? 'switching' : 'unavailable'))
         if (reason) {
           if (!automatic) { cancel(); show(reason) }
           return
         }
-        if (automatic && !inline && short) return
         const routeLabel = selectedLabel(selection, route)
-        const history = nextHistory ?? (snapshot.context ? historyFor(nodes, registry, input.draft) : [])
-        const body = { provider: route.provider, model: route.model, draft: input.draft, scope }
+        const draft = span ? input.draft.slice(span.start, span.end) : input.draft
+        const history = nextHistory ?? (!span && snapshot.context ? historyFor(nodes, registry, draft) : [])
+        const body = { provider: route.provider, model: route.model, draft, scope }
+        if (span) body.selection = true
         // Every automatic empty-box suggestion must be adoptable as soon as
         // it becomes visible. Only display the validated, complete response.
         if (inline) Object.assign(body, { mode, count: options.count, stream: !(automatic && next) })
         if (history.length) body.history = history
         const { source, user, project } = snapshot.memory
-        if (snapshot.context && source && (user || project)) body.memory = { sessionId, source, user, project }
+        if (!span && snapshot.context && source && (user || project)) body.memory = { sessionId, source, user, project }
         if (options.rules && (mode === 'rewrite' || mode === 'both')) body.rules = options.rules
-        if (options.terms.length) body.terms = options.terms
+        const terms = span ? options.terms.filter(t => draft.toLowerCase().includes(t.toLowerCase())) : options.terms
+        if (terms.length) body.terms = terms
         const style = learn && learned(profile)
         if (style && Object.keys(style).length) body.style = style
         cancel()
         if (next) predictedFor = nodes.at(-1)?.messageId
         const task = new AbortController()
         active = task
-        show('loading', { automatic, inline, next, routeLabel })
+        show('loading', { automatic, inline, next, routeLabel, span })
         const timeout = setTimeout(() => {
           if (active === task) { cancel(); show('timeout', { routeLabel }) }
         }, next || mode === 'complete' ? 18000 : 40000)
@@ -542,6 +717,7 @@ window.__ModuleLoader__.load({
           if (active !== task || task.signal.aborted) return
           sync()
           if (active !== task) return
+          if (automatic && !next && editor && (!atEnd(input) || !document.hasFocus() || document.hidden)) return close()
           const valid = response.ok && (data?.status === 'ready' || data?.status === 'keep')
           let away = automatic && next && (document.activeElement !== editor || !document.hasFocus())
           const suggestions = valid && inline && (away || atEnd(input)) ?
@@ -556,11 +732,17 @@ window.__ModuleLoader__.load({
           const used = data?.memoryUsed
           const reference = used && used.user + used.project > 0
             ? '参考记忆 · 用户 ' + used.user + ' / 项目 ' + used.project : ''
-          const extra = { automatic, next, inline: !!suffix, suffix, candidates, index: 0, rev: input.draftRev,
+          const extra = { automatic, next, inline: !!suffix, suffix, candidates, index: 0, rev: input.draftRev, span, offer: {},
             cached: !!data?.cached, reference, routeLabel }
           if (valid && data.status === 'ready' && mode !== 'next' && mode !== 'complete' &&
               typeof data.rewrite === 'string' && data.rewrite.trim() && typeof data.intent === 'string') {
-            show('ready', { ...extra, original: input.draft, intent: data.intent, text: data.rewrite, diff: false })
+            const text = fitSelection(data.rewrite, input, span)
+            const expanded = span && typeof data.expanded === 'string' && data.expanded.startsWith(draft) &&
+              data.expanded.length > draft.length && data.expanded.length <= 4000
+              ? fitSelection(data.expanded, input, span, true) : undefined
+            if (!text.trim() || text === draft) return show('keep', { routeLabel, span })
+            const detail = expanded && data.expanded.slice(draft.length).replace(/^[。.]?\s*/u, '')
+            show('ready', { ...extra, original: draft, intent: data.intent, text, expanded, detail, diff: false })
             preference.record('shown')
           } else if (suffix && away) {
             paused = { preview: extra, expires: Date.now() + 60000, shown: false }
@@ -572,6 +754,8 @@ window.__ModuleLoader__.load({
             show('uncertain')
           } else if (automatic && response.ok && (data?.status === 'changed' || (valid && inline))) {
             show('idle')
+          } else if (response.ok && data?.status === 'changed' && data.review) {
+            show('changed', { ...extra, original: draft, review: data.review })
           } else if (valid && typeof data.intent === 'string') {
             show('keep', { intent: data.intent, reference, routeLabel })
           } else {
@@ -588,27 +772,44 @@ window.__ModuleLoader__.load({
         const { candidates, index } = snapshot
         if (!snapshot.suffix || candidates?.length < 2 || !atEnd(shell.state.getSnapshot())) return
         const next = (index + candidates.length + step) % candidates.length
-        show(snapshot.status, { ...snapshot, index: next, suffix: candidates[next] })
+        show(snapshot.status, { ...snapshot, offer: {}, index: next, suffix: candidates[next] })
       }
       function toggleDiff() {
         if (snapshot.status !== 'ready') return
         snapshot = { ...snapshot, diff: !snapshot.diff }
         publish()
       }
-      function adopt(target, append = false) {
+      function restore(offer) {
+        const { review, rev, original, span, routeLabel } = snapshot
+        if (snapshot.status !== 'changed' || snapshot.offer !== offer || review?.kind !== 'assignment' ||
+            typeof review.repaired !== 'string' || !review.repaired.trim()) return
+        const input = shell.state.getSnapshot()
+        if (rev !== input.draftRev || blocked(shell, input, false, span)) return show('stale')
+        const text = fitSelection(review.repaired, input, span)
+        if (text === original) return show('keep', { span, routeLabel })
+        show('ready', { rev, original, span, routeLabel, offer: {}, text, restored: true, diff: false })
+        preference.record('shown')
+      }
+      function adopt(target, append = false, offer = snapshot.offer, expand = false) {
         const preview = snapshot
+        if (offer !== preview.offer || (expand && (!preview.span || !preview.expanded))) return
         if (append ? !preview.suffix : preview.status !== 'ready') return
         const input = shell.state.getSnapshot()
-        if (blocked(shell, input, append) || input.draftRev !== preview.rev ||
+        const { span } = preview
+        if (blocked(shell, input, append, span) || input.draftRev !== preview.rev ||
+            (span && input.draft.slice(span.start, span.end) !== preview.original) ||
             (append && !atEnd(input))) return show('stale')
         editing = true
         try {
-          const accepted = target.insertText(append ? preview.suffix : preview.text, {
+          const text = append ? preview.suffix : expand ? preview.expanded : preview.text
+          const accepted = target.insertText(text, span ?? {
             start: append ? input.draft.length : 0, end: input.draft.length, draftRev: preview.rev,
           })
           if (!accepted) return show('stale')
+          resetQuiet()
+          selected = false
           close()
-          preference.record(append ? 'tab' : 'revised', append ? input.draft + preview.suffix : preview.text)
+          preference.record(append ? 'tab' : 'revised', append ? input.draft + text : text)
           shell.focus()
         } finally { editing = false }
       }
@@ -620,20 +821,22 @@ window.__ModuleLoader__.load({
       function keydown(e) {
         // Bubble after Lexical so DSH's own command/reference menus get first choice.
         if (e.target !== editor || e.defaultPrevented || e.isComposing || e.keyCode === 229 ||
-            e.shiftKey || e.ctrlKey || e.metaKey || !snapshot.tab ||
+            e.shiftKey || e.ctrlKey || e.metaKey || composition ||
             editor.hasAttribute('data-composer-composing')) return
+        if (e.key === 'Escape' && !e.altKey && !e.repeat && editorReady() &&
+            (snapshot.inline || snapshot.status === 'ready' || snapshot.status === 'changed')) {
+          e.preventDefault()
+          e.stopPropagation()
+          dismiss()
+          return
+        }
+        if (!snapshot.tab) return
         if (e.altKey) {
           if (snapshot.suffix && snapshot.candidates.length > 1 && atEnd(shell.state.getSnapshot()) && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
             e.preventDefault()
             e.stopPropagation()
             cycle(e.key === 'ArrowDown' ? 1 : -1)
           }
-          return
-        }
-        if (e.key === 'Escape' && snapshot.inline) {
-          e.preventDefault()
-          e.stopPropagation()
-          close()
           return
         }
         if (e.key !== 'Tab') return
@@ -657,7 +860,22 @@ window.__ModuleLoader__.load({
         if (!editor) return
         actions = inputActions
         function selection() {
+          if (composition || editor.hasAttribute('data-composer-composing')) return
           if (document.activeElement !== editor) return blur()
+          const range = actions.captureInsertion()
+          const choosing = !!range && range.start !== range.end
+          if (choosing !== selected) {
+            selected = choosing
+            snapshot = { ...snapshot, selected }
+            publish()
+          }
+          if (snapshot.span) {
+            const next = choosing && trimmedSpan(shell.state.getSnapshot(), range)
+            if (next?.start !== snapshot.span.start || next?.end !== snapshot.span.end) return close()
+          } else if (choosing) {
+            clearTimeout(timer)
+            if (snapshot.automatic || active || snapshot.status === 'ready' || snapshot.review) return close()
+          }
           if (snapshot.inline && !atEnd(shell.state.getSnapshot())) dismissInline()
         }
         // Lexical can publish its caret after the browser's selectionchange.
@@ -668,20 +886,29 @@ window.__ModuleLoader__.load({
           else selection()
         }
         editor.addEventListener('keyup', onNavigation)
+        editor.addEventListener('keydown', historyEdit, true)
+        editor.addEventListener('beforeinput', historyEdit, true)
         editor.addEventListener('pointerup', selection)
         seat.addEventListener('keydown', keydown)
         editor.addEventListener('focus', scheduleNext)
         editor.addEventListener('blur', blur)
-        editor.addEventListener('compositionstart', dismissInline)
+        editor.addEventListener('compositionstart', startComposition, true)
+        editor.addEventListener('compositionend', finishComposition)
         document.addEventListener('selectionchange', selection)
         return () => {
           editor.removeEventListener('keyup', onNavigation)
+          editor.removeEventListener('keydown', historyEdit, true)
+          editor.removeEventListener('beforeinput', historyEdit, true)
+          clearTimeout(historyTimer)
+          historyTimer = undefined
           editor.removeEventListener('pointerup', selection)
           seat.removeEventListener('keydown', keydown)
           editor.removeEventListener('focus', scheduleNext)
           editor.removeEventListener('blur', blur)
-          editor.removeEventListener('compositionstart', dismissInline)
+          editor.removeEventListener('compositionstart', startComposition, true)
+          editor.removeEventListener('compositionend', finishComposition)
           document.removeEventListener('selectionchange', selection)
+          selected = false
           close()
           editor = actions = undefined
           replyPending = false
@@ -699,7 +926,8 @@ window.__ModuleLoader__.load({
         cancel()
         show('setup')
       }
-      return { get, subscribe, run, close, settings, cycle, toggleDiff, directory, sessionId,
+      return { get, subscribe, run, close, dismiss, restore, resume, settings, cycle, toggleDiff, directory, sessionId,
+        toggleAdaptive: () => toggle('adaptive'),
         saveOptions: options => preference.set('options', options),
         saveMemory: grants => preference.set('memory', permissions(grants)), toggleLearn: () => toggle('learn'),
         clearProfile: () => preference.set('profile', counts()), toggleAuto: () => toggle('auto'),
@@ -714,6 +942,7 @@ window.__ModuleLoader__.load({
     const spark = () => icon('M10 4c1.2 6 2.5 7.3 8 8.5-5.5 1.2-6.8 2.5-8 8.5-1.2-6-2.5-7.3-8-8.5C7.5 11.3 8.8 10 10 4ZM19 2v6m-3-3h6')
     function button(label, action, css, ...children) {
       return h('button', { type: 'button', title: label, 'aria-label': label, className: css,
+        onMouseDown: css === 'dpa-start' ? e => e.preventDefault() : undefined,
         onClick: () => action() }, ...children)
     }
     function Pager({ ctrl, index, total }) {
@@ -727,7 +956,8 @@ window.__ModuleLoader__.load({
         arrow(1, '下一个候选', 'm9 6 6 6-6 6'))
     }
     function Toolbar({ optimizer: ctrl, inputActions, useConversation, useSession }) {
-      const { status, auto, context, suffix, next, inline, index, candidates, partial, cached, reference, routeLabel } =
+      const { status, auto, context, suffix, next, inline, index, candidates, partial, cached, reference, routeLabel,
+        quiet, selected, offer } =
         React.useSyncExternalStore(ctrl.subscribe, ctrl.get)
       const mount = React.useRef(null)
       const nodes = useConversation(s => context ? s.views.get('chat')?.legacy?.nodes : undefined)
@@ -743,16 +973,19 @@ window.__ModuleLoader__.load({
       React.useLayoutEffect(() => ctrl.setNodes(nodes, running || streaming || unavailable, running || streaming),
         [ctrl, nodes, running, streaming, unavailable, inputActions])
       const busy = status === 'loading'
-      const label = busy ? partial ? '生成中' : next ? '预测中' : inline ? '思考中' : '取消' : auto ? '自动' : '优化'
-      return h('span', { className: 'dpa-tools', ref: mount, 'data-on': auto || busy || !!suffix || status === 'ready' },
+      const label = busy ? partial ? '生成中' : next ? '预测中' : inline ? '思考中' : '取消'
+        : selected ? '优化选区' : quiet === 'tail' ? '仅续写' : quiet === 'paused' ? '手动' : auto ? '自动' : '优化'
+      const compact = !busy && (selected ? '选区' : quiet !== 'normal' ? label : undefined)
+      return h('span', { className: 'dpa-tools', ref: mount, 'data-compact': compact,
+        'data-on': (auto && quiet !== 'paused') || !!selected || busy || !!suffix || status === 'ready' },
         suffix && candidates.length > 1 && h(Pager, { ctrl, index, total: candidates.length }),
         suffix ? h('button', { type: 'button', className: 'dpa-accept',
           title: [routeLabel, reference, cached && '已复用建议', 'Tab 采纳灰字，Esc 忽略'].filter(Boolean).join(' · '),
           'aria-label': '采纳续写',
-          onMouseDown: e => e.preventDefault(), onClick: () => ctrl.adopt(inputActions, true) },
+          onMouseDown: e => e.preventDefault(), onClick: () => ctrl.adopt(inputActions, true, offer) },
           h('kbd', null, 'Tab'), '采纳') :
-        button(busy ? '取消优化' : '优化提示词', busy ? ctrl.close : ctrl.run, 'dpa-start',
-          spark(), h('span', { role: 'status' }, label)),
+        button(busy ? '取消优化' : selected ? '优化选区' : '优化提示词', busy ? ctrl.close : ctrl.run, 'dpa-start',
+          spark(), h('span', { role: 'status', 'data-compact': compact }, label)),
         button('提示词优化设置', ctrl.settings, 'dpa-options', icon('m6 9 6 6 6-6', 13)))
     }
     function option(label, checked, onChange, hint, disabled = false) {
@@ -966,8 +1199,14 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dpa-scroll' }, h('fieldset', { disabled: busy },
           page === 0 && h(React.Fragment, null,
             option('全局自动预览', auto, ctrl.toggleAuto, '回答结束后自动预测下一句。输入满 2 字可续写，满 6 字可预览优化结果。'),
-            option('Tab 智能补全', tab, ctrl.toggleTab, '按一次 Tab 采纳灰字。没有灰字时，空框按 Tab 可手动预测。'),
-            option('结合当前会话', context, ctrl.toggleContext, '优先参考最近的用户要求，最多 6 条正文。关闭后暂停引用记忆和空框预测。'),
+            option('智能降低打扰', state.adaptive, ctrl.toggleAdaptive, tab
+              ? '2 分钟内按 Esc 或点「保留原文」两次后仅续写，三次后暂停 5 分钟。只影响本会话的自动建议。'
+              : '2 分钟内按 Esc 或点「保留原文」两次后，暂停本会话自动优化 5 分钟。', !auto),
+            state.quiet !== 'normal' && h('div', { className: 'dpa-row dpa-quiet' },
+              state.quiet === 'tail' ? '暂时只显示灰字' : '自动建议已暂停',
+              button('恢复自动', ctrl.resume, 'dpa-plain', '恢复自动')),
+            option('Tab 智能补全', tab, ctrl.toggleTab, '跟着灰字输入，Tab 只补剩余内容。空框按 Tab 可手动预测，Esc 忽略。'),
+            option('结合当前会话', context, ctrl.toggleContext, '最多参考 6 条正文。关闭后暂停引用记忆和空框预测。优化选区始终不带对话和记忆。'),
             option('学习输入偏好', learn, ctrl.toggleLearn, '只记录采纳统计。可在「规则与偏好」中查看或清空。'),
             h('div', { className: 'dpa-fields' },
               field('候选数量', 'select', input('count', Number), [1, 2, 3].map(n => choice(n, '最多 ' + n + ' 条'))),
@@ -1037,33 +1276,53 @@ window.__ModuleLoader__.load({
       return text.split(/^(【\p{Script=Han}{1,20}】|\[\p{L}[\p{L}\p{M} &/-]{0,39}\])$/mu)
         .map((part, i) => i % 2 ? h('strong', { key: i }, part) : part)
     }
+    const reviewLabels = { assignment: '人员分工', audience: '读者与内容', quantity: '数量与对象',
+      time: '时间安排', object: '操作对象', order: '先后顺序', condition: '条件分支', question: '提问意图',
+      action: '操作或授权', limit: '限制或否定', literal: '引文、代码或链接', term: '受保护的术语', length: '内容篇幅' }
+    function reviewText(review) {
+      if (!review) return messages.changed
+      const rows = review.changes ?? (review.counts ? [{ key: '数量', ...review.counts }] : [])
+      return h('div', { className: 'dpa-review' },
+        h('strong', null, (reviewLabels[review.kind] || '原意') + '可能有变，已保留原文。'),
+        ...(rows.length ? [h('div', { key: 'labels', className: 'dpa-reference' },
+          h('span', null, '核对项'), h('span', null, '原文'), h('span', null, '改写'))] : []),
+        ...rows.slice(0, 8).map(({ key, before, after }, index) =>
+          h('div', { key: index }, h('bdi', null, key), h('bdi', null, before || '未指定'),
+            h('bdi', null, after || '未找到对应内容'))))
+    }
     function Preview({ optimizer: ctrl, inputActions }) {
       const state = React.useSyncExternalStore(ctrl.subscribe, ctrl.get)
-      const { status, intent, text, original, inline, cached, diff } = state
+      const { status, intent, text, original, inline, cached, diff, span, offer, expanded, review } = state
       if (status === 'idle' || status === 'ghost' || (status === 'loading' && inline)) return null
       const settings = status === 'setup'
       const ready = status === 'ready'
       const busy = status === 'loading'
       const toggle = diff ? '查看成稿' : '查看差异'
       return h('section', { className: 'dpa-panel', 'aria-label': '提示词优化',
-        onKeyDown: e => { if (e.key === 'Escape') { e.stopPropagation(); ctrl.close() } } },
+        onKeyDown: e => { if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) { e.stopPropagation(); ctrl.dismiss() } } },
         h('div', { className: 'dpa-heading' },
-          spark(), h('strong', null, ready ? '优化结果' : settings ? '提示词优化设置' : '提示词优化'),
+          spark(), h('strong', null, review ? '原意核对' : span ? '选区优化' : ready ? '优化结果' : settings ? '提示词优化设置' : '提示词优化'),
           intent && h('span', { className: 'dpa-intent', title: intent }, cached ? '已复用 · ' : '意图 · ', intent),
+          state.restored && h('span', { className: 'dpa-intent' }, '已恢复原分工'),
           !ready && h('span', { style: { flex: 1 } }),
           ready && h('div', { className: 'dpa-actions' },
             button(toggle, ctrl.toggleDiff, 'dpa-plain', toggle),
-            button('保留原文', ctrl.close, 'dpa-plain', '保留原文'),
-            button('采用优化结果', () => ctrl.adopt(inputActions), 'dpa-apply', '采用')),
+            button('保留原文', () => ctrl.dismiss(offer), 'dpa-plain', '保留原文'),
+            button(span ? '替换选区' : '采用优化结果', () => ctrl.adopt(inputActions, false, offer), 'dpa-apply', span ? '替换选区' : '采用')),
+          review && button('保留原文', () => ctrl.dismiss(offer), 'dpa-plain', '保留原文'),
+          review?.repaired && button('恢复原分工', () => ctrl.restore(offer), 'dpa-apply', '恢复原分工'),
           busy && button('取消本次优化', ctrl.close, 'dpa-plain', '取消'),
           status === 'budget' && button('打开设置', ctrl.settings, 'dpa-plain', '打开设置'),
-          !ready && !busy && button('关闭', ctrl.close, 'dpa-close', icon('m6 6 12 12M18 6 6 18'))),
+          !ready && !busy && !review && button('关闭', ctrl.close, 'dpa-close', icon('m6 6 12 12M18 6 6 18'))),
         (state.routeLabel || state.reference) && h('span', { className: 'dpa-reference' },
-          [state.routeLabel, state.reference].filter(Boolean).join(' · ')),
+          [state.routeLabel, state.reference, span && '仅选区 · 未引用对话或记忆'].filter(Boolean).join(' · ')),
         settings ? h(Settings, { ctrl, state }) :
         h('div', { key: diff ? 'diff' : status, role: 'status', className: ready ? 'dpa-suggestion' + (diff ? ' dpa-diff' : '') : 'dpa-info', dir: 'auto' },
-          !ready ? messages[status] : !diff ? cleanPreview(text) :
-            diffParts(original, text).map(({ tag, text }, i) => h(tag, { key: i }, text))))
+          !ready ? status === 'changed' ? reviewText(review) : messages[status] : !diff ? cleanPreview(text) :
+            diffParts(original, text).map(({ tag, text }, i) => h(tag, { key: i }, text))),
+        expanded && h('div', { className: 'dpa-detail' },
+          h('span', null, '原文后补充'), h('span', null, state.detail),
+          button('只补一句', () => ctrl.adopt(inputActions, false, offer, true), 'dpa-plain', '只补一句')))
     }
     const css = `
     [data-composer-input][data-dpa-ghost]:not([data-composer-composing]):empty::after,
@@ -1089,6 +1348,16 @@ window.__ModuleLoader__.load({
     .dpa-panel .dpa-apply:hover{background:var(--dsw-alias-button-info-hover,var(--accent))}
     .dpa-suggestion{white-space:pre-wrap;overflow:auto;max-height:min(38vh,380px);overscroll-behavior:contain;overflow-wrap:anywhere;user-select:text;color:var(--dsw-alias-label-primary,CanvasText);font-size:14px;font-weight:400;line-height:1.65}
     .dpa-suggestion strong{font-weight:600}
+    .dpa-detail,.dpa-review>div{align-items:baseline;gap:6px 12px;overflow-wrap:anywhere}
+    .dpa-detail{display:flex;border-top:1px solid var(--border);padding-top:7px;flex-wrap:wrap}
+    .dpa-detail span:first-child{font-size:12px}
+    .dpa-detail span:nth-child(2){flex:1 1 160px;color:var(--dsw-alias-label-primary,CanvasText)}
+    .dpa-review{display:grid;gap:5px}
+    .dpa-review strong{color:var(--dsw-alias-label-primary,CanvasText)}
+    .dpa-review>div{display:grid;grid-template-columns:minmax(4em,1fr) 2fr 2fr;font-weight:400}
+    .dpa-review bdi:first-child{font-weight:600}
+    .dpa-review bdi:last-child{background:#e693261c;border-radius:4px;padding-inline:4px;justify-self:start}
+    .dpa-quiet{background:var(--hover);border-radius:8px;padding:2px 8px;margin-bottom:6px}
     .dpa-pager{display:inline-flex;align-items:center;font-size:11px;font-variant-numeric:tabular-nums}
     .dpa-tools .dpa-pager button{padding:0;width:18px}
     .dpa-diff del{background:#ec575321;text-decoration:line-through;text-decoration-color:#e45d52}
@@ -1123,7 +1392,12 @@ window.__ModuleLoader__.load({
     .dpa-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(70px,1fr));gap:6px;margin:8px 0}
     .dpa-metrics div{padding:6px 10px;background:color-mix(in srgb,var(--accent) 5%,transparent);border-radius:9px}
     .dpa-metrics strong{display:block;font-size:16px;line-height:24px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
-    @container (max-width:560px){.dpa-tools .dpa-start span{display:none}}
+    @container (max-width:560px){
+      .dpa-tools .dpa-start span:not([data-compact]){display:none}
+      .dpa-tools[data-compact] .dpa-start svg{display:none}
+      .dpa-tools .dpa-start span[data-compact]{font-size:0}
+      .dpa-tools .dpa-start span[data-compact]::after{content:attr(data-compact);font-size:12px}
+    }
     @media(max-width:520px){.dpa-heading{flex-wrap:wrap}.dpa-intent{order:2;flex-basis:100%;margin:0}.dpa-panel{padding:8px 10px}}
     `
     return {

@@ -48,7 +48,7 @@ function desktop(storage = new Map()) {
       return new Promise(resolve => requests.push({
         payload: JSON.parse(init.body), signal: init.signal,
         // Deliberately return even after abort to test stale network results.
-        reply: data => resolve({ ok: true, json: async () => data }),
+        reply: (data, status = 200) => resolve(Response.json(data, { status })),
         stream() {
           let controller
           const body = new ReadableStream({ start(c) { controller = c } })
@@ -256,8 +256,8 @@ function composer(draft = '', nodes = [user('讨论会议'), assistant('请继�
   const attributes = new Map()
   const editor = app.document.activeElement = {
     isContentEditable: true,
-    addEventListener: (k, fn) => handlers.set(k, fn),
-    removeEventListener: k => handlers.delete(k),
+    addEventListener: (k, fn, capture) => handlers.set(k === 'keydown' && capture ? 'captureKey' : k, fn),
+    removeEventListener: (k, fn, capture) => handlers.delete(k === 'keydown' && capture ? 'captureKey' : k),
     hasAttribute: key => attributes.has(key),
     setAttribute: (k, v) => attributes.set(k, v),
     removeAttribute: k => attributes.delete(k),
@@ -1190,6 +1190,449 @@ function readPreview(ui) {
   return { body: text(body), parts: elements(body).slice(1), click }
 }
 
+const typeDraft = (ui, draft) => ui.state.update({ draft, draftRev: ui.state.getSnapshot().draftRev + 1 })
+const selectRange = (ui, start, end) => {
+  ui.actions.captureInsertion = () => ({ start, end, draftRev: ui.state.getSnapshot().draftRev })
+  ui.handlers.get('pointerup')()
+}
+async function offer(ui, draft, suffix, extra = {}) {
+  typeDraft(ui, draft)
+  const index = ui.requests.length
+  ui.app.tick()
+  const request = ui.requests[index]
+  assert.ok(request, '本次停笔应有预览请求')
+  request.reply({ status: 'keep', suffix, ...extra })
+  await flush()
+  return request
+}
+
+test('跟打仅复用已校验的剩余灰字，不复用改写、增加请求或重复计入曝光', async () => {
+  const ui = autoComposer([])
+  const draft = '请把会议记录'
+  ui.ctrl.toggleLearn()
+  await offer(ui, draft, '整理成待办清单。', { status: 'ready', rewrite: '请梳理会议记录。', intent: '整理' })
+  assert.equal(ui.ctrl.get().status, 'ready')
+  for (const typed of ['整', '整理成']) {
+    typeDraft(ui, draft + typed)
+    assert.equal(ghostText(ui), '整理成待办清单。'.slice(typed.length))
+    assert.equal(ui.ctrl.get().status, 'ghost')
+    assert.equal(ui.ctrl.get().text, undefined)
+    ui.app.tick()
+  }
+  assert.equal(ui.ctrl.get().profile.shown, 1)
+  assert.equal(ui.requests.length, 1)
+  assert.ok(ui.press())
+  assert.deepEqual(ui.insertions, [{ text: '待办清单。', start: draft.length + 3, end: draft.length + 3, draftRev: 15 }])
+  assert.equal(ui.ctrl.get().profile.accepted, 1)
+  assert.equal(ui.press('Enter'), false)
+})
+
+test('空框候选跟打后优先保留已选项，剔除不匹配项，可继续切换或完全打完', async () => {
+  const ui = autoComposer()
+  ui.app.tick(400)
+  const candidates = ['请归纳结论。', '请归纳依据。', '列出问题。']
+  ui.requests[0].reply({ status: 'keep', suffix: candidates[0], candidates })
+  await flush()
+  ui.press('ArrowDown', { altKey: true })
+  typeDraft(ui, '请归')
+  assert.equal(ghostText(ui), '纳依据。')
+  assert.equal(ui.ctrl.get().candidates.length, 2)
+  assert.equal(ui.press('ArrowDown', { altKey: true }), true)
+  assert.equal(ghostText(ui), '纳结论。')
+  typeDraft(ui, candidates[0])
+  ui.app.tick()
+  assert.equal(ui.requests.length, 1)
+  assert.equal(ghostText(ui), null)
+  assert.equal(ui.press(), false)
+})
+
+test('跟打偏离、回删、中间编辑、移动光标和切换账号均不能采纳旧候选', async () => {
+  for (const change of [
+    ui => typeDraft(ui, '请把改'),
+    ui => typeDraft(ui, '请'),
+    ui => typeDraft(ui, '请再把'),
+    ui => { selectRange(ui, 0, 1); typeDraft(ui, '请把会') },
+    ui => ui.state.update({ draft: '请把会', draftRev: 14, attachmentIds: ['a'] }),
+    ui => ui.directory.update({ status: 'loading' }),
+  ]) {
+    const ui = autoComposer([])
+    await offer(ui, '请把', '会议记录整理好。')
+    change(ui)
+    assert.equal(ghostText(ui), null)
+    assert.equal(ui.press(), false)
+    assert.equal(ui.insertions.length, 0)
+  }
+})
+
+test('手动空框预测与中文输入法组词后仍可跟打，拼音中间态不请求也不写入', async () => {
+  const ui = composer()
+  assert.ok(ui.press())
+  ui.requests[0].reply({ status: 'keep', suffix: '整理会议记录。' })
+  await flush()
+  ui.attributes.set('data-composer-composing', '')
+  ui.handlers.get('compositionstart')()
+  typeDraft(ui, 'zheng')
+  ui.app.tick()
+  assert.equal(ghostText(ui), null)
+  assert.equal(ui.press(), false)
+  typeDraft(ui, '整')
+  ui.handlers.get('compositionend')()
+  ui.attributes.delete('data-composer-composing')
+  ui.app.tick(0)
+  assert.equal(ghostText(ui), '理会议记录。')
+  assert.equal(ui.requests.length, 1)
+  assert.ok(ui.press())
+  assert.deepEqual(ui.insertions, [{ text: '理会议记录。', start: 1, end: 1, draftRev: 14 }])
+})
+
+test('只向模型发送选区，不携带周边文本、会话、记忆，保留换行及空格且按原修订号替换', async () => {
+  const ui = composer('另一个段落🙂\n  简单讲讲影响。 \n末尾保持原样')
+  ui.ctrl.saveMemory({ source: 'demo', user: true, project: true })
+  const draft = ui.state.getSnapshot().draft
+  const start = draft.indexOf('简单')
+  selectRange(ui, start - 2, start + 9)
+  const pending = ui.ctrl.run()
+  const { payload } = ui.requests[0]
+  assert.equal(payload.draft, '简单讲讲影响。')
+  assert.equal(payload.selection, true)
+  assert.equal(payload.history, undefined)
+  assert.equal(payload.memory, undefined)
+  assert.doesNotMatch(JSON.stringify(payload), /另一个段落|末尾保持原样/)
+  ui.requests[0].finish('用通俗语言说明影响。')
+  await pending
+  const preview = readPreview(ui)
+  assert.equal(preview.body, '用通俗语言说明影响。')
+  preview.click('查看差异')
+  assert.equal(readPreview(ui).body.includes('末尾保持原样'), false)
+  readPreview(ui).click('替换选区')
+  assert.deepEqual(ui.insertions, [{ start, end: start + 7, text: '用通俗语言说明影响。', draftRev: 12 }])
+})
+
+test('选区单独补一句只应用经过校验的分支，原文被编辑后不再写入', async () => {
+  for (const stale of [false, true]) {
+    const ui = composer('前文。说说哪里变了。后文。')
+    selectRange(ui, 3, 10)
+    const pending = ui.ctrl.run()
+    ui.requests[0].reply({ status: 'ready', intent: '润色', rewrite: '概括主要变化。', expanded: '说说哪里变了。合并重复内容。' })
+    await pending
+    const preview = readPreview(ui)
+    if (stale) typeDraft(ui, '其他内容')
+    preview.click('只补一句')
+    assert.deepEqual(ui.insertions, stale ? [] : [{ start: 3, end: 10, text: '说说哪里变了。合并重复内容。', draftRev: 12 }])
+  }
+})
+
+test('无效选区不得退回整稿，自动预览也不能上传所选内容或后台草稿', async () => {
+  for (const [start, end] of [[0, 2], [-1, 1], [3, 4], [2, 100], [6, 7]]) {
+    const ui = autoComposer([])
+    ui.ctrl.saveOptions({ ...ui.ctrl.get().options, terms: ['DSH'] })
+    typeDraft(ui, '  🙂 DSH 其他内容')
+    selectRange(ui, start, end)
+    ui.app.tick()
+    assert.equal(ui.requests.length, 0)
+    const pending = ui.ctrl.run()
+    assert.equal(ui.requests.length, 0, String(start))
+    await pending
+  }
+  const ui = autoComposer([])
+  typeDraft(ui, '只在前台显示这条建议')
+  ui.app.document.activeElement = null
+  ui.app.tick()
+  assert.equal(ui.requests.length, 0)
+})
+
+test('发现职责对调时不会直接写入，点恢复后仍需人工采用，选区以外保持不变', async () => {
+  const original = '张三负责设计，李四负责测试。'
+  const repaired = '由张三负责设计，李四负责测试。'
+  const ui = composer('之前。' + original + '之后。')
+  selectRange(ui, 3, 3 + original.length)
+  const pending = ui.ctrl.run()
+  ui.requests[0].reply({ status: 'changed', review: {
+    kind: 'assignment', changes: [{ key: '张三', before: '设计', after: '测试' }], repaired,
+  } })
+  await pending
+  assert.equal(ui.ctrl.get().status, 'changed')
+  ui.ctrl.adopt(ui.actions)
+  assert.equal(ui.insertions.length, 0)
+  readPreview(ui).click('恢复原分工')
+  assert.equal(readPreview(ui).body, repaired)
+  assert.equal(ui.insertions.length, 0)
+  readPreview(ui).click('替换选区')
+  assert.deepEqual(ui.insertions, [{ start: 3, end: 3 + original.length, text: repaired, draftRev: 12 }])
+  assert.equal(ui.requests.length, 1)
+})
+
+test('手动核对只显示数量对照，关闭或尝试采用都不写入草稿', async () => {
+  const ui = composer('请列出 3 项。')
+  const pending = ui.ctrl.run()
+  ui.requests[0].reply({ status: 'changed', review: { kind: 'quantity', counts: { before: '3项', after: '4项' } } })
+  await pending
+  const preview = readPreview(ui)
+  assert.match(preview.body, /已保留原文.*核对项.*原文.*改写.*3项.*4项/)
+  ui.ctrl.adopt(ui.actions)
+  preview.click('保留原文')
+  assert.equal(ui.insertions.length, 0)
+  assert.equal(ui.requests.length, 1)
+})
+
+test('同数不同分配时只展示分配范围，不能采用、恢复分工或改动选区', async () => {
+  const draft = '之前。周五前交 3 项。之后。'
+  const ui = composer(draft)
+  selectRange(ui, 3, draft.length - 3)
+  const pending = ui.ctrl.run()
+  ui.requests[0].reply({ status: 'changed', review: { kind: 'quantity',
+    changes: [{ key: '分配范围', before: '3项', after: '各3项' }] } })
+  await pending
+  const preview = readPreview(ui)
+  assert.match(preview.body, /已保留原文.*分配范围.*3项.*各3项/)
+  assert.throws(() => preview.click('替换选区'), /缺少按钮/)
+  assert.throws(() => preview.click('恢复原分工'), /缺少按钮/)
+  ui.ctrl.adopt(ui.actions)
+  preview.click('保留原文')
+  assert.equal(ui.insertions.length, 0)
+  assert.equal(ui.requests.length, 1)
+})
+
+test('明确拒绝两次后只续写，三次暂停，手动优化及采用即时恢复，其他会话不受影响', async () => {
+  const ui = autoComposer([])
+  const other = ui.app.mount('b', '')
+  const { storage } = ui.app
+  await offer(ui, '整理会议记录内容', '中的要点。')
+  ui.press('Escape')
+  await offer(ui, '整理本次会议的记录', null, { status: 'ready', rewrite: '请整理本次会议记录。', intent: '整理' })
+  readPreview(ui).click('保留原文')
+  assert.equal(ui.ctrl.get().quiet, 'tail')
+  const next = await offer(ui, '归纳今天的讨论结果', '中的疑问。')
+  assert.equal(next.payload.mode, 'complete')
+  ui.press('Escape')
+  assert.equal(ui.ctrl.get().quiet, 'paused')
+  typeDraft(ui, '请检查这条记录')
+  ui.app.tick()
+  assert.equal(ui.requests.length, 3)
+  typeDraft(other, '隔离的会话使用原设置')
+  ui.app.tick()
+  assert.equal(ui.requests.length, 4)
+  const job = ui.ctrl.run()
+  ui.requests[4].finish('请复核本条记录。')
+  await job
+  readPreview(ui).click('采用')
+  assert.equal(ui.ctrl.get().quiet, 'normal')
+  assert.equal(storage.size, 1)
+  assert.equal((await offer(ui, '整理本次会议纪要', '中的建议。')).payload.mode, 'both')
+})
+
+test('普通编辑、失焦和手动放弃不降频，关闭智能降频后恢复常规请求', async () => {
+  const ui = autoComposer([])
+  for (let i = 0; i < 3; i++) {
+    await offer(ui, '请梳理讨论要点' + i, '的内容。')
+    ui.handlers.get('blur')()
+    const manual = ui.ctrl.run()
+    ui.requests.at(-1).finish('请总结。')
+    await manual
+    readPreview(ui).click('保留原文')
+  }
+  assert.equal(ui.ctrl.get().quiet, 'normal')
+  ui.ctrl.toggleAdaptive()
+  assert.equal(ui.ctrl.get().adaptive, false)
+  for (let i = 0; i < 3; i++) {
+    const req = await offer(ui, '需要整理的会议纪要' + i, '的内容。')
+    assert.equal(req.payload.mode, 'both')
+    ui.press('Escape')
+  }
+  assert.equal(ui.ctrl.get().quiet, 'normal')
+  assert.equal(desktop(ui.app.storage).mount().ctrl.get().adaptive, false)
+})
+
+test('短时降频会抑制空框预测，手动 Tab 可用，恢复与超时不补发旧请求', async () => {
+  for (const stage of ['tail', 'paused', 'resume']) {
+    const ui = autoComposer([])
+    for (let i = 1; i <= (stage === 'tail' ? 2 : 3); i++) {
+      await offer(ui, '整理讨论结果' + i, '的重点。')
+      ui.press('Escape')
+    }
+    const size = ui.requests.length
+    typeDraft(ui, '')
+    ui.ctrl.setNodes([user('讨论内容'), assistant('讨论结束')])
+    ui.app.tick(400)
+    assert.equal(ui.requests.length, size)
+    assert.equal(ui.press(), true)
+    assert.equal(ui.requests.length, size + 1)
+    ui.requests.at(-1).reply({ status: 'keep', suffix: '概括主要结论。' })
+    await flush()
+    ui.press('Escape')
+    assert.equal(ui.ctrl.get().quiet, stage === 'tail' ? 'tail' : 'paused')
+    if (stage === 'resume') ui.ctrl.resume()
+    else ui.app.tick(stage === 'tail' ? 120000 : 300000)
+    assert.equal(ui.ctrl.get().quiet, 'normal')
+    ui.app.tick(400)
+    ui.app.tick()
+    assert.equal(ui.requests.length, size + 1)
+    assert.equal((await offer(ui, '整理会议讨论结果', '的重点。')).payload.mode, 'both')
+  }
+})
+
+test('浏览其他会话再回来保留本会话的临时降频，不写入偏好', async () => {
+  const ui = autoComposer([])
+  for (let i = 1; i <= 2; i++) {
+    await offer(ui, '整理会议纪要' + i, '的重点。')
+    ui.press('Escape')
+  }
+  ui.leave()
+  const unmount = ui.ctrl.subscribe(() => {})
+  assert.equal(ui.ctrl.get().quiet, 'tail')
+  assert.equal(ui.app.storage.size, 1)
+  unmount()
+})
+
+test('输入法组词期间移动焦点、切换模型或会话、关闭开关均不可恢复旧灰字', async () => {
+  for (const change of [
+    ui => ui.handlers.get('blur')(),
+    ui => ui.directory.update({ current: { provider: 'p', model: 'new' } }),
+    ui => ui.ctrl.setNodes([user('另一轮讨论')]),
+    ui => { ui.ctrl.toggleTab(); ui.ctrl.toggleTab() },
+    ui => { ui.ctrl.toggleAuto(); ui.ctrl.toggleAuto() },
+  ]) {
+    const ui = autoComposer([])
+    await offer(ui, '请把记录', '整理好。')
+    ui.handlers.get('compositionstart')()
+    typeDraft(ui, '请把记录zheng')
+    change(ui)
+    typeDraft(ui, '请把记录整')
+    ui.handlers.get('compositionend')()
+    ui.app.tick(0)
+    assert.equal(ghostText(ui), null)
+    assert.equal(ui.press(), false)
+    assert.equal(ui.insertions.length, 0)
+  }
+})
+
+test('连续组词跨两个提交周期，取消组词或延迟撤销标记时仍只追加余文', async () => {
+  const ui = autoComposer([])
+  await offer(ui, '请把记录', '整理成清单。')
+  const start = () => { ui.attributes.set('data-composer-composing', ''); ui.handlers.get('compositionstart')() }
+  start()
+  typeDraft(ui, '请把记录整')
+  ui.handlers.get('compositionend')()
+  start()
+  typeDraft(ui, '请把记录整理')
+  ui.handlers.get('compositionend')()
+  ui.app.tick(0)
+  assert.equal(ghostText(ui), null)
+  ui.attributes.delete('data-composer-composing')
+  ui.app.tick(16)
+  assert.equal(ghostText(ui), '成清单。')
+  start()
+  typeDraft(ui, '请把记录整理cheng')
+  typeDraft(ui, '请把记录整理')
+  ui.handlers.get('compositionend')()
+  ui.attributes.delete('data-composer-composing')
+  ui.app.tick(0)
+  assert.equal(ghostText(ui), '成清单。')
+  assert.equal(ui.requests.length, 1)
+})
+
+test('撤销与重做由宿主处理，不重发旧草稿或重复联想，下次输入照常请求', async () => {
+  for (const event of [
+    { key: 'z', metaKey: true }, { key: 'Z', ctrlKey: true, shiftKey: true }, { key: 'y', ctrlKey: true },
+    { inputType: 'historyUndo' }, { inputType: 'historyRedo' },
+  ]) {
+    const ui = autoComposer([])
+    const prefix = '请把记录整理成'
+    await offer(ui, '请把记录', '整理成待办清单。')
+    typeDraft(ui, prefix)
+    ui.actions.insertText = text => { typeDraft(ui, prefix + text); return true }
+    assert.ok(ui.press())
+    ui.handlers.get(event.inputType ? 'beforeinput' : 'captureKey')({ ...event, target: ui.editor })
+    typeDraft(ui, prefix)
+    ui.app.tick(0)
+    ui.app.tick()
+    assert.equal(ui.requests.length, 1)
+    assert.equal(ghostText(ui), null)
+    assert.equal(ui.ctrl.get().quiet, 'normal')
+    await offer(ui, prefix + '单独的', '文档。')
+    assert.equal(ui.requests.length, 2)
+    ui.unbind()
+    assert.equal(ui.handlers.size, 0)
+  }
+})
+
+test('部分选句时保留右侧句号和换行，避免重复标点，短语不提供盲目补句', async () => {
+  for (const [tail, detail] of [['。\n后文', true], ['，后面还有半句。', false]]) {
+    const ui = composer('前文。说明变化' + tail)
+    selectRange(ui, 3, 7)
+    const job = ui.ctrl.run()
+    ui.requests.at(-1).reply({ status: 'ready', intent: '说明', rewrite: '说明主要变化。', expanded: '说明变化。合并相近内容。' })
+    await job
+    assert.equal(readPreview(ui).body, '说明主要变化')
+    assert.equal(ui.ctrl.get().expanded, detail ? '说明变化。合并相近内容' : undefined)
+    readPreview(ui).click('替换选区')
+    assert.deepEqual(ui.insertions, [{ text: '说明主要变化', start: 3, end: 7, draftRev: 12 }])
+  }
+})
+
+test('改选其他位置即撤回旧选区，已关闭的按钮不能采纳后一次建议', async () => {
+  for (const waiting of [true, false]) {
+    const ui = composer('原段落。第二段。')
+    selectRange(ui, 0, 4)
+    const first = ui.ctrl.run()
+    const req = ui.requests[0]
+    let preview
+    if (!waiting) {
+      req.finish('原段落润色。')
+      await first
+      preview = readPreview(ui)
+    }
+    selectRange(ui, 4, 8)
+    assert.equal(ui.ctrl.get().status, 'idle')
+    if (waiting) {
+      assert.ok(req.signal.aborted)
+      req.finish('旧段落。')
+      await first
+    }
+    const last = ui.ctrl.run()
+    ui.requests.at(-1).finish('第二段润色。')
+    await last
+    preview?.click('替换选区')
+    assert.equal(ui.insertions.length, 0)
+    readPreview(ui).click('替换选区')
+    assert.deepEqual(ui.insertions, [{ text: '第二段润色。', start: 4, end: 8, draftRev: 12 }])
+  }
+})
+
+test('选区跨越字素、数字、术语、代码、引文和链接的边界时不发请求', async () => {
+  for (const [original, part] of [
+    ['👩‍💻工作', '👩'], ['10 个要点', '0 个要点'], ['“新标题”', '标题'],
+    ['文本中含 \x60my_value\x60 。', 'my_'], ['看看 https://example.org/sample', 'example'],
+    ['邮箱 demo@example.com', 'demo'], ['API Key：示例占位值', '示例占位值'],
+    ['三条要求', '三'], ['请保留 C++', 'C+'],
+  ]) {
+    const ui = composer(original)
+    ui.ctrl.saveOptions({ ...ui.ctrl.get().options, terms: ['C++'] })
+    const start = original.indexOf(part)
+    selectRange(ui, start, start + part.length)
+    const pending = ui.ctrl.run()
+    assert.equal(ui.requests.length, 0, original)
+    await pending
+  }
+})
+
+test('超长整稿中可优化短选区，模型看不到其余术语，草稿版本过期立即拒绝请求', async () => {
+  const ui = composer('a'.repeat(5000) + '整理 DSH。')
+  ui.ctrl.saveOptions({ ...ui.ctrl.get().options, terms: ['DSH', '其他受保护的词'] })
+  selectRange(ui, 5000, 5007)
+  const job = ui.ctrl.run()
+  assert.deepEqual(ui.requests[0].payload.terms, ['DSH'])
+  assert.equal(ui.requests[0].payload.draft, '整理 DSH。')
+  ui.requests[0].finish('说明 DSH。')
+  await job
+  readPreview(ui).click('替换选区')
+  assert.deepEqual(ui.insertions, [{ text: '说明 DSH。', start: 5000, end: 5007, draftRev: 12 }])
+  const stale = composer('短句。')
+  stale.actions.captureInsertion = () => ({ start: 0, end: 2, draftRev: 11 })
+  await stale.ctrl.run()
+  assert.equal(stale.requests.length, 0)
+})
+
 test('停笔优化未通过校验时静默收起临时灰字，主动优化仍提示保留原文并可重试', async () => {
   const ui = autoComposer([])
   const draft = '请按三个方向整理工作总结'
@@ -1218,6 +1661,46 @@ test('停笔优化未通过校验时静默收起临时灰字，主动优化仍�
   ui.requests[2].finish('请将工作总结按三个方向归纳整理。')
   await retry
   assert.equal(readPreview(ui).body, '请将工作总结按三个方向归纳整理。')
+  assert.deepEqual(ui.insertions, [])
+})
+
+test('官方模型登录、限流、额度和网络等错误说明可操作，草稿不变且不会自动切换模型', async () => {
+  for (const [status, expected] of [
+    ['credential', /登录/], ['forbidden', /权限/], ['quota', /额度/], ['rate', /频繁/],
+    ['unsupported', /更换模型|重新选择/], ['upgrade', /更新 DSH/], ['network', /网络/],
+  ]) {
+    const original = '请按分工整理会议纪要。'
+    const ui = composer(original)
+    ui.directory.update({ current: { provider: 'deepseek-account', model: 'deepseek-flash' } })
+    const pending = ui.ctrl.run()
+    ui.requests[0].reply({ status, message: 'private detail' }, 503)
+    await pending
+    assert.match(readPreview(ui).body, expected, status)
+    assert.doesNotMatch(readPreview(ui).body, /private detail/)
+    assert.equal(ui.requests.length, 1)
+    assert.equal(ui.state.getSnapshot().draft, original)
+    assert.deepEqual(ui.insertions, [])
+  }
+})
+
+test('在线续写流在显示部分灰字后报错，撤下候选且不能用 Tab 采纳', async () => {
+  const ui = autoComposer([], '请帮我写一')
+  ui.directory.update({ current: { provider: 'deepseek-official', model: 'deepseek-flash' } })
+  ui.state.update({ draft: '请帮我把', draftRev: 13 })
+  ui.app.tick()
+  const stream = ui.requests[0].stream()
+  stream.enqueue(delta('会议记录整'))
+  await flush()
+  assert.equal(ghostText(ui), '会议记录整')
+  stream.enqueue(frame({ type: 'done', status: 'rate', message: 'private detail' }))
+  stream.close()
+  await flush()
+  assert.equal(ghostText(ui), null)
+  assert.equal(ui.press(), false)
+  assert.match(readPreview(ui).body, /频繁/)
+  assert.doesNotMatch(readPreview(ui).body, /private detail/)
+  assert.equal(ui.state.getSnapshot().draft, '请帮我把')
+  assert.equal(ui.requests.length, 1)
   assert.deepEqual(ui.insertions, [])
 })
 

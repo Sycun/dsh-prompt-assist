@@ -48,12 +48,23 @@ function createCache() {
   }
 }
 
+// DSH reports a failure directly on stream finish or inside a thrown LlmError.
 // Return only a fixed status. Adapter errors may contain private details.
 function modelFailure(error) {
-  const missingPiKey = error?.code === 'PI_AI_ERROR' && typeof error.message === 'string' &&
+  const code = error?.failure?.code ?? error?.code
+  const status = error?.failure?.status ?? error?.status
+  const missingPiKey = code === 'PI_AI_ERROR' && typeof error.message === 'string' &&
     error.message.startsWith('No API key for provider:')
-  if (missingPiKey || error?.code === 'MISSING_CREDENTIAL' || error?.code === 'INVALID_CREDENTIAL' ||
-      error?.status === 401) return 'credential'
+  if (code === 'CLIENT_UPGRADE_REQUIRED') return 'upgrade'
+  if (code === 'MODEL_UNSUPPORTED' || code === 'UNKNOWN_MODEL') return 'unsupported'
+  if (status === 403) return 'forbidden'
+  if (missingPiKey || status === 401 || ['AUTH', 'MISSING_CREDENTIAL', 'INVALID_CREDENTIAL',
+    'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_TOKEN_INVALID'].includes(code)) return 'credential'
+  if (code === 'ACCOUNT_QUOTA' || code === 'QUOTA' || status === 402) return 'quota'
+  if (code === 'RATE_LIMIT' || status === 429) return 'rate'
+  if (code === 'TIMEOUT' || code === 'MESSAGES_IDLE' || code === 'MODEL_LISTING_TIMEOUT') return 'timeout'
+  if (code === 'TRANSPORT') return 'network'
+  if (code === 'STREAM_CLOSED') return 'incomplete'
   return 'model'
 }
 
@@ -113,7 +124,7 @@ async function generate(llm, { provider, model, scope }, input, maxTokens, signa
   const blocks = assembler.blocks()
   if (blocks.some(block => block.type !== 'text' && block.type !== 'reasoning')) return { status: 'invalid' }
   const text = blocks.filter(block => block.type === 'text').map(block => block.text).join('')
-  return checkResult(draft, text, mode, history, input)
+  return checkResult(draft, text, mode, history, input, true)
 }
 
 function ndjson(run, abort) {
@@ -240,6 +251,7 @@ export function apply(ctx) {
         return response(400, { status: 'input' })
       }
       // The host resolves the session and obtains summaries. The client cannot supply memory text.
+      if (value.selection && value.memories !== undefined) return response(400, { status: 'input' })
       const input = modelInput({ ...value, memories: undefined })
       if (!input) return response(400, { status: 'input' })
       if (lifetime.signal.aborted || request.signal.aborted) return response(503, { status: 'model' })
@@ -254,7 +266,8 @@ export function apply(ctx) {
       if (value.stream) return ndjson(run, abort)
       try {
         const { stats, cached, ...result } = await run()
-        const status = ['timeout', 'model', 'credential'].includes(result.status) ? 503 : 200
+        const status = ['timeout', 'model', 'credential', 'forbidden', 'quota', 'rate',
+          'unsupported', 'upgrade', 'network'].includes(result.status) ? 503 : 200
         return response(status, value.scope ? { ...result, stats, cached } : result)
       } catch { return response(503, { status: 'storage' }) }
     },
